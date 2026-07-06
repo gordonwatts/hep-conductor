@@ -1,0 +1,43 @@
+[project]
+name = "hep-conductor"
+version = "0.1.0"
+description = "Deterministic orchestration for agent-driven HEP analysis workflows."
+readme = "README.md"
+authors = [
+    { name = "Gordon Watts", email = "gwatts@uw.edu" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "jinja2>=3.1.0",
+    "jsonschema>=4.0.0",
+    "pydantic>=2.7.0",
+    "pydantic-settings>=2.2.0",
+    "pyyaml>=6.0.0",
+    "rich>=13.7.0",
+    "typer>=0.12.0",
+]
+
+[project.scripts]
+hep-conductor = "hep_conductor.cli:app"
+
+[dependency-groups]
+dev = [
+    "mypy>=1.10.0",
+    "pytest>=8.2.0",
+    "ruff>=0.5.0",
+    "types-jsonschema>=4.0.0",
+    "types-pyyaml>=6.0.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.mypy]
+python_version = "3.12"
+warn_unused_configs = true
+strict = true
+
+[build-system]
+requires = ["uv_build>=0.11.21,<0.12.0"]
+build-backend = "uv_build"
