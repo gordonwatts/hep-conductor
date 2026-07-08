@@ -5,11 +5,14 @@ import sys
 from pathlib import Path
 
 import pytest
+import typer
 
 from hep_conductor.backend import CommandTemplateBackend, MockBackend
+from hep_conductor.cli import _resolve_user_prompt
 from hep_conductor.compiler import compile_workflow
 from hep_conductor.engine import run_phase
 from hep_conductor.loader import PackLoadError
+from hep_conductor.scaffold import add_phase_to_workflow, scaffold_workspace
 from hep_conductor.workspace import AnalysisWorkspace, init_workspace
 
 
@@ -153,6 +156,16 @@ def test_init_and_run_phase_with_mock_backend(tmp_path: Path) -> None:
     assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == "hello\n"
     assert (workspace.root / ".hep-conductor/events.jsonl").exists()
     assert (workspace.root / "workflow_pack/pack.yaml").exists()
+    log_files = list((workspace.root / "logs").glob("strategy_executor_*.log"))
+    assert len(log_files) == 1
+    log_text = log_files[0].read_text(encoding="utf-8")
+    assert "# Worker Role" in log_text
+    assert "You are the executor." in log_text
+    assert "# Phase Prompt" in log_text
+    assert "Write strategy for analysis-001." in log_text
+    assert "Original user prompt:\nMeasure a toy process" in log_text
+    assert "Technology policy:\n- Prefer uproot for ROOT file I/O." in log_text
+    assert "Expected outputs:\n- outputs/strategy.md" in log_text
 
 
 def test_command_template_backend_creates_expected_output(tmp_path: Path) -> None:
@@ -177,3 +190,73 @@ def test_state_can_be_loaded_after_run(tmp_path: Path) -> None:
     loaded = AnalysisWorkspace(workspace.root).load_state()
     assert loaded.analysis_id == "analysis-003"
     assert loaded.artifacts[0].name == "strategy_report"
+
+
+def test_scaffold_workspace_creates_runnable_dummy_phase(tmp_path: Path) -> None:
+    workspace, pack = scaffold_workspace(
+        tmp_path / "draft",
+        analysis_id="draft-001",
+        user_prompt="Start a new workflow",
+        phase_id="hello_world",
+        phase_name="Hello World",
+    )
+    compiled = compile_workflow(pack)
+    assert [phase.id for phase in compiled.phases] == ["hello_world"]
+    assert (pack / "phases/hello_world/phase.yaml").exists()
+    assert (workspace / "workflow_pack/pack.yaml").exists()
+
+    state = run_phase(workspace, pack, "hello_world", backend=MockBackend("hello\n"))
+    assert state.completed_phases == ["hello_world"]
+    assert (workspace / "outputs/hello_world/DUMMY.md").read_text(encoding="utf-8") == "hello\n"
+
+
+def test_add_phase_appends_dummy_to_draft_workflow(tmp_path: Path) -> None:
+    workspace, pack = scaffold_workspace(
+        tmp_path / "draft",
+        analysis_id="draft-002",
+        user_prompt="Start a new workflow",
+        phase_id="first_phase",
+    )
+    phase_dir = add_phase_to_workflow(workspace, "second_phase", phase_name="Second Phase")
+    assert phase_dir == pack / "phases" / "second_phase"
+
+    compiled = compile_workflow(pack)
+    assert [phase.id for phase in compiled.phases] == ["first_phase", "second_phase"]
+    assert compiled.phases[1].produced_artifacts[0].path == "outputs/second_phase/DUMMY.md"
+
+
+def test_scaffold_files_explain_prompt_and_config_roles(tmp_path: Path) -> None:
+    workspace, pack = scaffold_workspace(
+        tmp_path / "draft",
+        analysis_id="draft-003",
+        user_prompt="Start a new workflow",
+        phase_id="first_phase",
+    )
+    phase_yaml = (pack / "phases/first_phase/phase.yaml").read_text(encoding="utf-8")
+    phase_prompt = (pack / "phases/first_phase/prompt.md").read_text(encoding="utf-8")
+    workflow_yaml = (pack / "workflows/draft_workflow.yaml").read_text(encoding="utf-8")
+
+    assert "configuration, not LLM prompt text" in (pack / "pack.yaml").read_text(encoding="utf-8")
+    assert "This file is read by hep-conductor; it is not sent to the LLM verbatim" in phase_yaml
+    assert "How this file is handed to the LLM" not in phase_yaml
+    assert "assembled prompt is written to the workspace under `prompts/`" in phase_prompt
+    assert "It does not contain the phase" in workflow_yaml
+
+    add_phase_to_workflow(workspace, "second_phase")
+    updated_workflow = (pack / "workflows/draft_workflow.yaml").read_text(encoding="utf-8")
+    assert "Workflow composition file" in updated_workflow
+    assert "- use: phases/first_phase" in updated_workflow
+    assert "- use: phases/second_phase" in updated_workflow
+
+
+def test_resolve_user_prompt_accepts_file(tmp_path: Path) -> None:
+    prompt_file = tmp_path / "prompt.md"
+    prompt_file.write_text("# Long prompt\n\nDo the analysis.\n", encoding="utf-8")
+    assert _resolve_user_prompt(None, prompt_file) == "# Long prompt\n\nDo the analysis.\n"
+
+
+def test_resolve_user_prompt_rejects_inline_and_file(tmp_path: Path) -> None:
+    prompt_file = tmp_path / "prompt.md"
+    prompt_file.write_text("Prompt\n", encoding="utf-8")
+    with pytest.raises(typer.BadParameter):
+        _resolve_user_prompt("inline", prompt_file)

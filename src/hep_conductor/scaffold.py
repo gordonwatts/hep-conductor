@@ -1,0 +1,321 @@
+"""Scaffold editable draft workflow packs."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from textwrap import dedent
+
+import yaml
+
+from .workspace import init_workspace
+
+PHASE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+
+
+class ScaffoldError(ValueError):
+    """Raised when a draft workflow cannot be scaffolded."""
+
+
+def validate_phase_id(phase_id: str) -> None:
+    if not PHASE_ID_PATTERN.match(phase_id):
+        raise ScaffoldError(
+            "Phase IDs must start with a lowercase letter and contain only "
+            "lowercase letters, digits, and underscores"
+        )
+
+
+def write_text(path: Path, text: str, *, overwrite: bool = False) -> None:
+    if path.exists() and not overwrite:
+        raise ScaffoldError(f"Refusing to overwrite existing file: {path}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dedent(text).lstrip(), encoding="utf-8")
+
+
+def default_source_pack_path(workspace: Path | str) -> Path:
+    return Path(workspace).resolve() / "workflow_source"
+
+
+def scaffold_phase(pack_root: Path, phase_id: str, *, name: str | None = None) -> None:
+    validate_phase_id(phase_id)
+    phase_name = name or phase_id.replace("_", " ").title()
+    phase_dir = pack_root / "phases" / phase_id
+    if phase_dir.exists():
+        raise ScaffoldError(f"Phase already exists: {phase_id}")
+
+    write_text(
+        phase_dir / "phase.yaml",
+        f"""
+        # Phase module contract for `{phase_id}`.
+        # This file is read by hep-conductor; it is not sent to the LLM verbatim.
+        # The conductor uses it to find prompts, roles, artifacts, checks, and gates.
+
+        id: {phase_id}
+        name: {phase_name}
+
+        # Human-facing summary of the phase. The conductor may show this in
+        # status output or include it in future summaries, but v1 does not send
+        # this field directly to the worker prompt.
+        description: Draft placeholder phase. Replace this contract as the workflow evolves.
+
+        # Phase-specific long-form prompt. This Markdown file is rendered with
+        # variables such as {{{{ analysis_id }}}} and {{{{ user_prompt }}}}, then
+        # assembled with the role prompt and runtime context before the worker
+        # backend is invoked.
+        prompt: prompt.md
+
+        # Worker roles name prompt files from the pack-level `roles` mapping.
+        # For this scaffold, `executor` resolves to `roles/executor.md`.
+        workers:
+          - role: executor
+
+        # Variables and artifacts the conductor expects to have available before
+        # running this phase. `user_prompt` is copied into the analysis workspace
+        # as `prompt.md` during workspace initialization.
+        requires:
+          variables:
+            - user_prompt
+
+        # Artifacts the worker should create. The mock backend writes these
+        # paths automatically; a real worker backend should write them itself.
+        produces:
+          artifacts:
+            - name: {phase_id}_output
+              type: draft_report
+              path: outputs/{phase_id}/DUMMY.md
+              required: true
+
+        # Deterministic conductor checks run after the worker returns. These are
+        # code-level checks, not LLM prompts.
+        checks:
+          - required_artifacts_exist
+          - required_file_nonempty
+
+        # Gates block phase completion. This draft has no gates yet; add review
+        # or human-approval gates when the phase becomes real.
+        gates: []
+        """,
+    )
+    write_text(
+        phase_dir / "prompt.md",
+        f"""
+        # {phase_name}
+
+        ## What This File Is
+
+        This is the phase-specific prompt for `{phase_id}`. `hep-conductor`
+        renders this Markdown with runtime variables, then combines it with:
+
+        - the worker role prompt from `roles/executor.md`,
+        - the original user prompt stored in the workspace as `prompt.md`,
+        - runtime context such as the analysis ID and expected output paths,
+        - any technology policy selected by the workflow.
+
+        That assembled prompt is written to the workspace under `prompts/` and
+        handed to the configured worker backend.
+
+        ## Draft Instructions
+
+        Replace this with the actual task instructions, expected reasoning,
+        artifact requirements, and review criteria for this phase.
+
+        Analysis ID: `{{{{ analysis_id }}}}`
+
+        Original user prompt:
+
+        {{{{ user_prompt }}}}
+
+        Produce `outputs/{phase_id}/DUMMY.md`.
+        """,
+    )
+    write_text(
+        phase_dir / "README.md",
+        f"""
+        # {phase_name}
+
+        This directory is a draft phase module.
+
+        Start here:
+
+        - Edit `prompt.md` to describe what the LLM worker should do.
+        - Edit `phase.yaml` to declare inputs, outputs, checks, gates, workers,
+          and reviewers.
+        - Replace `outputs/{phase_id}/DUMMY.md` with meaningful artifact names
+          once the phase has a real contract.
+
+        `phase.yaml` is conductor configuration. `prompt.md` is the long text
+        that becomes part of the assembled worker prompt.
+        """,
+    )
+
+
+def scaffold_draft_pack(
+    pack_root: Path | str,
+    *,
+    workflow_name: str,
+    pack_name: str,
+    phase_id: str,
+    phase_name: str | None = None,
+) -> Path:
+    root = Path(pack_root).resolve()
+    if root.exists() and any(root.iterdir()):
+        raise ScaffoldError(f"Pack directory is not empty: {root}")
+    root.mkdir(parents=True, exist_ok=True)
+
+    write_text(
+        root / "pack.yaml",
+        f"""
+        # Workflow pack manifest.
+        # hep-conductor reads this file to discover workflows, roles, policies,
+        # and schemas. It is configuration, not LLM prompt text.
+
+        name: {pack_name}
+        version: 0.1.0
+
+        # Human-facing summary for this pack. Useful in CLI output, docs, and
+        # provenance. This is not sent to workers by default.
+        description: Draft workflow pack scaffolded by hep-conductor.
+
+        # Workflow files available in this pack. `default` is used when a CLI
+        # command does not pass an explicit workflow path.
+        workflows:
+          default: workflows/{workflow_name}.yaml
+          workflows:
+            - workflows/{workflow_name}.yaml
+
+        # Role names used by phase modules. Each role resolves to a Markdown
+        # prompt that is assembled with the phase prompt before invoking a
+        # worker or reviewer backend.
+        roles:
+          executor: roles/executor.md
+
+        # Add policy and schema paths here as the draft workflow becomes real.
+        policies: {{}}
+        schemas: {{}}
+        """,
+    )
+    write_text(
+        root / "workflows" / f"{workflow_name}.yaml",
+        f"""
+        # Workflow composition file.
+        # This orders reusable phase modules. It does not contain the phase
+        # prompt text; each phase points to its own prompt in `phases/*/prompt.md`.
+
+        workflow:
+          name: {workflow_name}
+
+          # Human-facing workflow summary for docs/provenance. v1 does not send
+          # this field directly to the worker prompt.
+          description: Draft workflow scaffolded by hep-conductor.
+          pack: {pack_name}
+
+          # Phases run in this order. `hep-conductor add-phase` appends another
+          # `- use: phases/<phase_id>` entry here.
+          phases:
+            - use: phases/{phase_id}
+        """,
+    )
+    write_text(
+        root / "roles" / "executor.md",
+        """
+        # Executor
+
+        ## What This File Is
+
+        This is a role prompt. `hep-conductor` combines it with the selected
+        phase prompt and runtime context before handing the assembled prompt to
+        the worker backend.
+
+        ## Draft Role
+
+        You are the worker responsible for this draft phase. Follow the phase
+        prompt, write the declared artifacts, and keep outputs inspectable.
+        """,
+    )
+    scaffold_phase(root, phase_id, name=phase_name)
+    return root
+
+
+def scaffold_workspace(
+    workspace: Path | str,
+    *,
+    analysis_id: str,
+    user_prompt: str,
+    workflow_name: str = "draft_workflow",
+    pack_name: str = "draft-pack",
+    phase_id: str = "draft_phase",
+    phase_name: str | None = None,
+) -> tuple[Path, Path]:
+    workspace_path = Path(workspace).resolve()
+    pack_root = default_source_pack_path(workspace_path)
+    scaffold_draft_pack(
+        pack_root,
+        workflow_name=workflow_name,
+        pack_name=pack_name,
+        phase_id=phase_id,
+        phase_name=phase_name,
+    )
+    init_workspace(
+        workspace_path,
+        pack_root,
+        f"workflows/{workflow_name}.yaml",
+        analysis_id,
+        user_prompt,
+    )
+    (workspace_path / ".hep-conductor" / "source_pack_path.txt").write_text(
+        str(pack_root), encoding="utf-8"
+    )
+    return workspace_path, pack_root
+
+
+def add_phase_to_workflow(
+    workspace: Path | str,
+    phase_id: str,
+    *,
+    phase_name: str | None = None,
+    pack_root: Path | str | None = None,
+    workflow: str | None = None,
+) -> Path:
+    workspace_path = Path(workspace).resolve()
+    source_path_file = workspace_path / ".hep-conductor" / "source_pack_path.txt"
+    root = Path(pack_root).resolve() if pack_root else default_source_pack_path(workspace_path)
+    if pack_root is None and source_path_file.exists():
+        root = Path(source_path_file.read_text(encoding="utf-8").strip()).resolve()
+    if not root.exists():
+        raise ScaffoldError(f"Pack root does not exist: {root}")
+
+    scaffold_phase(root, phase_id, name=phase_name)
+    workflow_path = root / (workflow or _default_workflow(root))
+    data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("workflow"), dict):
+        raise ScaffoldError(f"Invalid workflow file: {workflow_path}")
+    phases = data["workflow"].setdefault("phases", [])
+    if not isinstance(phases, list):
+        raise ScaffoldError(f"Workflow phases must be a list: {workflow_path}")
+    phases.append({"use": f"phases/{phase_id}"})
+    _append_phase_reference(workflow_path, phase_id)
+    return root / "phases" / phase_id
+
+
+def _default_workflow(pack_root: Path) -> str:
+    pack_path = pack_root / "pack.yaml"
+    data = yaml.safe_load(pack_path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ScaffoldError(f"Invalid pack manifest: {pack_path}")
+    workflows = data.get("workflows")
+    if not isinstance(workflows, dict) or not isinstance(workflows.get("default"), str):
+        raise ScaffoldError(f"pack.yaml must define workflows.default: {pack_path}")
+    default = workflows["default"]
+    if not isinstance(default, str):
+        raise ScaffoldError(f"pack.yaml workflows.default must be a string: {pack_path}")
+    return default
+
+
+def _append_phase_reference(workflow_path: Path, phase_id: str) -> None:
+    text = workflow_path.read_text(encoding="utf-8")
+    if "\n          phases:\n" not in text and "\n  phases:\n" not in text:
+        raise ScaffoldError(f"Could not find a phases list in workflow file: {workflow_path}")
+    if f"- use: phases/{phase_id}" in text:
+        raise ScaffoldError(f"Workflow already references phase: {phase_id}")
+    with workflow_path.open("a", encoding="utf-8") as stream:
+        stream.write(f"    - use: phases/{phase_id}\n")

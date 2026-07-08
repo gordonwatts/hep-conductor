@@ -23,12 +23,13 @@ class MockBackend(WorkerBackend):
 
     def run_worker(self, invocation: WorkerInvocation) -> WorkerResult:
         invocation_id = str(uuid.uuid4())
+        prompt_text = invocation.prompt_path.read_text(encoding="utf-8")
         for output in invocation.expected_outputs:
             output.parent.mkdir(parents=True, exist_ok=True)
             output.write_text(self.output_text, encoding="utf-8")
         transcript = invocation.workspace_path / "logs" / f"{invocation.phase_id}_{invocation.role}_{invocation_id}.log"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        transcript.write_text("mock backend completed\n", encoding="utf-8")
+        transcript.write_text(prompt_text, encoding="utf-8")
         return WorkerResult(
             invocation_id=invocation_id,
             transcript_path=transcript,
