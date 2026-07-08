@@ -64,7 +64,6 @@ Run the first phase with the built-in mock backend:
 ```powershell
 uv run hep-conductor run-phase `
   $workspace `
-  ..\hep-packs\packs\iris-hep-analysis `
   strategy
 ```
 
@@ -113,7 +112,6 @@ uv run hep-conductor init `
 
 uv run hep-conductor run-phase `
   $workspace `
-  ..\hep-packs\packs\iris-hep-analysis `
   strategy `
   --command-template "python $writer {expected_outputs}"
 ```
@@ -159,7 +157,6 @@ Run the dummy phase with the mock backend:
 ```powershell
 uv run hep-conductor run-phase `
   $workspace `
-  "$workspace\workflow_source" `
   first_phase
 ```
 

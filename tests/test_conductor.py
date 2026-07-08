@@ -151,7 +151,8 @@ def test_init_and_run_phase_with_mock_backend(tmp_path: Path) -> None:
         tmp_path / "analysis", pack, None, "analysis-001", "Measure a toy process"
     )
     assert state.current_phase == "strategy"
-    state = run_phase(workspace.root, pack, "strategy", backend=MockBackend("hello\n"))
+    assert (workspace.root / ".hep-conductor/source_pack_path.txt").read_text(encoding="utf-8") == str(pack)
+    state = run_phase(workspace.root, "strategy", backend=MockBackend("hello\n"))
     assert state.completed_phases == ["strategy"]
     assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == "hello\n"
     assert (workspace.root / ".hep-conductor/events.jsonl").exists()
@@ -178,7 +179,7 @@ def test_command_template_backend_creates_expected_output(tmp_path: Path) -> Non
         encoding="utf-8",
     )
     backend = CommandTemplateBackend(f"{sys.executable} {script} {{expected_outputs}}")
-    state = run_phase(workspace.root, pack, "strategy", backend=backend)
+    state = run_phase(workspace.root, "strategy", backend=backend)
     assert state.worker_results[-1].status == "succeeded"
     assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == "from command\n"
 
@@ -186,7 +187,7 @@ def test_command_template_backend_creates_expected_output(tmp_path: Path) -> Non
 def test_state_can_be_loaded_after_run(tmp_path: Path) -> None:
     pack = make_pack(tmp_path)
     workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-003", "Prompt")
-    run_phase(workspace.root, pack, "strategy", backend=MockBackend())
+    run_phase(workspace.root, "strategy", backend=MockBackend())
     loaded = AnalysisWorkspace(workspace.root).load_state()
     assert loaded.analysis_id == "analysis-003"
     assert loaded.artifacts[0].name == "strategy_report"
@@ -204,8 +205,9 @@ def test_scaffold_workspace_creates_runnable_dummy_phase(tmp_path: Path) -> None
     assert [phase.id for phase in compiled.phases] == ["hello_world"]
     assert (pack / "phases/hello_world/phase.yaml").exists()
     assert (workspace / "workflow_pack/pack.yaml").exists()
+    assert (workspace / ".hep-conductor/source_pack_path.txt").read_text(encoding="utf-8") == str(pack)
 
-    state = run_phase(workspace, pack, "hello_world", backend=MockBackend("hello\n"))
+    state = run_phase(workspace, "hello_world", backend=MockBackend("hello\n"))
     assert state.completed_phases == ["hello_world"]
     assert (workspace / "outputs/hello_world/DUMMY.md").read_text(encoding="utf-8") == "hello\n"
 

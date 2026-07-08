@@ -24,15 +24,14 @@ def _phase_by_id(compiled: CompiledWorkflow, phase_id: str) -> CompiledPhase:
 
 def run_phase(
     workspace_root: Path | str,
-    pack_root: Path | str,
     phase_id: str,
     *,
     workflow: str | None = None,
     backend: WorkerBackend | None = None,
 ) -> WorkflowState:
     backend = backend or MockBackend()
-    compiled = compile_workflow(pack_root, workflow)
     workspace = AnalysisWorkspace(workspace_root)
+    compiled = compile_workflow(workspace.resolve_pack_root(), workflow)
     state = workspace.load_state()
     user_prompt = (workspace.root / "prompt.md").read_text(encoding="utf-8")
     phase = _phase_by_id(compiled, phase_id)
@@ -111,15 +110,14 @@ def run_phase(
 
 def run_all(
     workspace_root: Path | str,
-    pack_root: Path | str,
     *,
     workflow: str | None = None,
     backend: WorkerBackend | None = None,
 ) -> WorkflowState:
-    compiled = compile_workflow(pack_root, workflow)
     workspace = AnalysisWorkspace(workspace_root)
+    compiled = compile_workflow(workspace.resolve_pack_root(), workflow)
     state = workspace.load_state()
     remaining = [phase for phase in compiled.phases if phase.id not in state.completed_phases]
     for phase in remaining:
-        state = run_phase(workspace_root, pack_root, phase.id, workflow=workflow, backend=backend)
+        state = run_phase(workspace_root, phase.id, workflow=workflow, backend=backend)
     return state

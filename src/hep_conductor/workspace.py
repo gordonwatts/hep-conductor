@@ -23,6 +23,7 @@ class AnalysisWorkspace:
         self.meta_dir = self.root / ".hep-conductor"
         self.state_path = self.meta_dir / "workflow_state.json"
         self.events_path = self.meta_dir / "events.jsonl"
+        self.source_pack_path = self.meta_dir / "source_pack_path.txt"
         self.prompts_dir = self.root / "prompts"
         self.logs_dir = self.root / "logs"
         self.outputs_dir = self.root / "outputs"
@@ -34,6 +35,7 @@ class AnalysisWorkspace:
         for path in [self.meta_dir, self.prompts_dir, self.logs_dir, self.outputs_dir]:
             path.mkdir(parents=True, exist_ok=True)
         (self.root / "prompt.md").write_text(user_prompt, encoding="utf-8")
+        self.source_pack_path.write_text(str(compiled.pack_root), encoding="utf-8")
         if self.snapshot_dir.exists():
             shutil.rmtree(self.snapshot_dir)
         shutil.copytree(
@@ -64,6 +66,17 @@ class AnalysisWorkspace:
         if not self.state_path.exists():
             raise WorkspaceError(f"No workflow state found at {self.state_path}")
         return WorkflowState.model_validate_json(self.state_path.read_text(encoding="utf-8"))
+
+    def resolve_pack_root(self) -> Path:
+        if self.source_pack_path.exists():
+            resolved = Path(self.source_pack_path.read_text(encoding="utf-8").strip()).resolve()
+            if resolved.exists():
+                return resolved
+        if self.snapshot_dir.exists():
+            return self.snapshot_dir.resolve()
+        raise WorkspaceError(
+            f"No pack reference found in {self.root}; expected {self.source_pack_path} or {self.snapshot_dir}"
+        )
 
     def save_state(self, state: WorkflowState) -> None:
         state.updated_at = datetime.now(UTC)

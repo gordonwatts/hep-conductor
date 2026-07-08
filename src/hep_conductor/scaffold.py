@@ -262,9 +262,6 @@ def scaffold_workspace(
         analysis_id,
         user_prompt,
     )
-    (workspace_path / ".hep-conductor" / "source_pack_path.txt").write_text(
-        str(pack_root), encoding="utf-8"
-    )
     return workspace_path, pack_root
 
 

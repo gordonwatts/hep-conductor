@@ -95,7 +95,7 @@ def scaffold_workspace_command(
     )
     console.print(f"Initialized draft workspace: {workspace_path}")
     console.print(f"Editable workflow source: {pack_root}")
-    console.print(f"Run with: hep-conductor run-phase {workspace_path} {pack_root} {phase_id}")
+    console.print(f"Run with: hep-conductor run-phase {workspace_path} {phase_id}")
 
 
 @app.command("add-phase")
@@ -121,34 +121,31 @@ def add_phase(
 @app.command("run-phase")
 def run_phase(
     workspace: Path,
-    pack: Path,
     phase_id: str,
     workflow: str | None = None,
     command_template: str | None = typer.Option(None, "--command-template"),
 ) -> None:
-    state = run_one_phase(workspace, pack, phase_id, workflow=workflow, backend=_backend(command_template))
+    state = run_one_phase(workspace, phase_id, workflow=workflow, backend=_backend(command_template))
     console.print(f"Completed phases: {', '.join(state.completed_phases)}")
 
 
 @app.command("run")
 def run(
     workspace: Path,
-    pack: Path,
     workflow: str | None = None,
     command_template: str | None = typer.Option(None, "--command-template"),
 ) -> None:
-    state = run_all(workspace, pack, workflow=workflow, backend=_backend(command_template))
+    state = run_all(workspace, workflow=workflow, backend=_backend(command_template))
     console.print(f"Completed phases: {', '.join(state.completed_phases)}")
 
 
 @app.command()
 def resume(
     workspace: Path,
-    pack: Path,
     workflow: str | None = None,
     command_template: str | None = typer.Option(None, "--command-template"),
 ) -> None:
-    state = run_all(workspace, pack, workflow=workflow, backend=_backend(command_template))
+    state = run_all(workspace, workflow=workflow, backend=_backend(command_template))
     console.print(f"Current phase: {state.current_phase}")
 
 
