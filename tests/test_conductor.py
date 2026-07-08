@@ -6,9 +6,10 @@ from pathlib import Path
 
 import pytest
 import typer
+from typer.testing import CliRunner
 
 from hep_conductor.backend import CommandTemplateBackend, MockBackend
-from hep_conductor.cli import _resolve_user_prompt
+from hep_conductor.cli import _resolve_user_prompt, app
 from hep_conductor.compiler import compile_workflow
 from hep_conductor.engine import run_phase
 from hep_conductor.loader import PackLoadError
@@ -262,3 +263,32 @@ def test_resolve_user_prompt_rejects_inline_and_file(tmp_path: Path) -> None:
     prompt_file.write_text("Prompt\n", encoding="utf-8")
     with pytest.raises(typer.BadParameter):
         _resolve_user_prompt("inline", prompt_file)
+
+
+def test_cli_help_documents_commands_and_arguments() -> None:
+    runner = CliRunner()
+
+    top_level = runner.invoke(app, ["--help"])
+    assert top_level.exit_code == 0
+    for command in [
+        "validate-pack",
+        "validate-workflow",
+        "init",
+        "scaffold-workspace",
+        "add-phase",
+        "run-phase",
+        "run",
+        "resume",
+        "status",
+        "approve",
+        "list-artifacts",
+    ]:
+        assert command in top_level.output
+
+    run_phase_help = runner.invoke(app, ["run-phase", "--help"])
+    assert run_phase_help.exit_code == 0
+    assert "Run one phase using the pack linked to the workspace." in run_phase_help.output
+    assert "Workspace whose recorded pack should be used." in run_phase_help.output
+    assert "Phase ID to execute." in run_phase_help.output
+    assert "Optional workflow path inside the linked pack" in run_phase_help.output
+    assert "--command-template" in run_phase_help.output

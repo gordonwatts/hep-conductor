@@ -37,30 +37,53 @@ def _resolve_user_prompt(user_prompt: str | None, user_prompt_file: Path | None)
 
 @app.callback()
 def main(verbose: bool = typer.Option(False, "--verbose", "-v")) -> None:
+    """Configure CLI logging verbosity."""
+
     logging.basicConfig(level=logging.DEBUG if verbose else logging.INFO)
 
 
 @app.command("validate-pack")
-def validate_pack(pack: Path) -> None:
+def validate_pack(
+    pack: Path = typer.Argument(..., help="Path to a workflow pack directory containing pack.yaml."),
+) -> None:
+    """Validate that a workflow pack can be loaded."""
+
     compiled = compile_workflow(pack)
     console.print(f"Valid pack: {compiled.pack.name} {compiled.pack.version}")
 
 
 @app.command("validate-workflow")
-def validate_workflow(pack: Path, workflow: str | None = None) -> None:
+def validate_workflow(
+    pack: Path = typer.Argument(..., help="Path to the workflow pack directory."),
+    workflow: str | None = typer.Argument(
+        None,
+        help="Optional workflow path inside the pack, for example workflows/default.yaml.",
+    ),
+) -> None:
+    """Validate one workflow definition from a pack."""
+
     compiled = compile_workflow(pack, workflow)
     console.print(f"Valid workflow: {compiled.workflow.workflow.name} ({len(compiled.phases)} phases)")
 
 
 @app.command()
 def init(
-    workspace: Path,
-    pack: Path,
-    analysis_id: str,
-    user_prompt: str | None = typer.Option(None, "--user-prompt"),
-    user_prompt_file: Path | None = typer.Option(None, "--user-prompt-file"),
-    workflow: str | None = None,
+    workspace: Path = typer.Argument(..., help="Path where the analysis workspace will be created."),
+    pack: Path = typer.Argument(..., help="Path to the source workflow pack to snapshot into the workspace."),
+    analysis_id: str = typer.Argument(..., help="Stable analysis identifier to record in workspace state."),
+    user_prompt: str | None = typer.Option(None, "--user-prompt", help="Inline prompt text for the analysis."),
+    user_prompt_file: Path | None = typer.Option(
+        None,
+        "--user-prompt-file",
+        help="Path to a file containing the original user prompt.",
+    ),
+    workflow: str | None = typer.Argument(
+        None,
+        help="Optional workflow path inside the pack, for example workflows/default.yaml.",
+    ),
 ) -> None:
+    """Initialize a workspace from a workflow pack."""
+
     _, _, state = init_workspace(
         workspace,
         pack,
@@ -73,16 +96,36 @@ def init(
 
 @app.command("scaffold-workspace")
 def scaffold_workspace_command(
-    workspace: Path,
-    analysis_id: str,
-    user_prompt: str | None = typer.Option(None, "--user-prompt"),
-    user_prompt_file: Path | None = typer.Option(None, "--user-prompt-file"),
-    workflow_name: str = typer.Option("draft_workflow", "--workflow-name"),
-    pack_name: str = typer.Option("draft-pack", "--pack-name"),
-    phase_id: str = typer.Option("draft_phase", "--phase-id"),
-    phase_name: str | None = typer.Option(None, "--phase-name"),
+    workspace: Path = typer.Argument(..., help="Workspace directory where the draft pack will live."),
+    analysis_id: str = typer.Argument(..., help="Stable analysis identifier to record in workspace state."),
+    user_prompt: str | None = typer.Option(None, "--user-prompt", help="Inline prompt text for the analysis."),
+    user_prompt_file: Path | None = typer.Option(
+        None,
+        "--user-prompt-file",
+        help="Path to a file containing the original user prompt.",
+    ),
+    workflow_name: str = typer.Option(
+        "draft_workflow",
+        "--workflow-name",
+        help="Name to use for the generated workflow YAML file.",
+    ),
+    pack_name: str = typer.Option(
+        "draft-pack",
+        "--pack-name",
+        help="Pack name written into the generated pack manifest.",
+    ),
+    phase_id: str = typer.Option(
+        "draft_phase",
+        "--phase-id",
+        help="Phase ID for the initial draft phase scaffold.",
+    ),
+    phase_name: str | None = typer.Option(
+        None,
+        "--phase-name",
+        help="Optional human-readable label for the initial draft phase.",
+    ),
 ) -> None:
-    """Create a draft workflow workspace with one dummy phase."""
+    """Create a draft workspace with a generated pack and one dummy phase."""
 
     workspace_path, pack_root = scaffold_workspace(
         workspace,
@@ -100,13 +143,25 @@ def scaffold_workspace_command(
 
 @app.command("add-phase")
 def add_phase(
-    workspace: Path,
-    phase_id: str,
-    phase_name: str | None = typer.Option(None, "--phase-name"),
-    pack: Path | None = typer.Option(None, "--pack"),
-    workflow: str | None = typer.Option(None, "--workflow"),
+    workspace: Path = typer.Argument(..., help="Workspace whose draft workflow should be extended."),
+    phase_id: str = typer.Argument(..., help="Phase ID to append to the draft workflow."),
+    phase_name: str | None = typer.Option(
+        None,
+        "--phase-name",
+        help="Optional human-readable label for the new draft phase.",
+    ),
+    pack: Path | None = typer.Option(
+        None,
+        "--pack",
+        help="Optional explicit path to the editable pack source. Defaults to the workspace-linked source pack.",
+    ),
+    workflow: str | None = typer.Option(
+        None,
+        "--workflow",
+        help="Optional workflow file path inside the pack when the default should not be used.",
+    ),
 ) -> None:
-    """Append a dummy phase to the end of the current draft workflow."""
+    """Append a dummy phase to the editable draft workflow."""
 
     phase_dir = add_phase_to_workflow(
         workspace,
@@ -120,43 +175,79 @@ def add_phase(
 
 @app.command("run-phase")
 def run_phase(
-    workspace: Path,
-    phase_id: str,
-    workflow: str | None = None,
-    command_template: str | None = typer.Option(None, "--command-template"),
+    workspace: Path = typer.Argument(..., help="Workspace whose recorded pack should be used."),
+    phase_id: str = typer.Argument(..., help="Phase ID to execute."),
+    workflow: str | None = typer.Argument(
+        None,
+        help="Optional workflow path inside the linked pack, for example workflows/default.yaml.",
+    ),
+    command_template: str | None = typer.Option(
+        None,
+        "--command-template",
+        help="Command template used by the mock worker backend instead of the built-in mock.",
+    ),
 ) -> None:
+    """Run one phase using the pack linked to the workspace."""
+
     state = run_one_phase(workspace, phase_id, workflow=workflow, backend=_backend(command_template))
     console.print(f"Completed phases: {', '.join(state.completed_phases)}")
 
 
 @app.command("run")
 def run(
-    workspace: Path,
-    workflow: str | None = None,
-    command_template: str | None = typer.Option(None, "--command-template"),
+    workspace: Path = typer.Argument(..., help="Workspace whose recorded pack should be executed."),
+    workflow: str | None = typer.Argument(
+        None,
+        help="Optional workflow path inside the linked pack, for example workflows/default.yaml.",
+    ),
+    command_template: str | None = typer.Option(
+        None,
+        "--command-template",
+        help="Command template used by the mock worker backend instead of the built-in mock.",
+    ),
 ) -> None:
+    """Run every remaining phase in the linked workspace pack."""
+
     state = run_all(workspace, workflow=workflow, backend=_backend(command_template))
     console.print(f"Completed phases: {', '.join(state.completed_phases)}")
 
 
 @app.command()
 def resume(
-    workspace: Path,
-    workflow: str | None = None,
-    command_template: str | None = typer.Option(None, "--command-template"),
+    workspace: Path = typer.Argument(..., help="Workspace whose recorded pack should be resumed."),
+    workflow: str | None = typer.Argument(
+        None,
+        help="Optional workflow path inside the linked pack, for example workflows/default.yaml.",
+    ),
+    command_template: str | None = typer.Option(
+        None,
+        "--command-template",
+        help="Command template used by the mock worker backend instead of the built-in mock.",
+    ),
 ) -> None:
+    """Resume execution from the current phase recorded in workspace state."""
+
     state = run_all(workspace, workflow=workflow, backend=_backend(command_template))
     console.print(f"Current phase: {state.current_phase}")
 
 
 @app.command()
-def status(workspace: Path) -> None:
+def status(
+    workspace: Path = typer.Argument(..., help="Workspace whose recorded state should be shown."),
+) -> None:
+    """Print the current workspace state as JSON."""
+
     state = AnalysisWorkspace(workspace).load_state()
     console.print_json(state.model_dump_json(indent=2))
 
 
 @app.command()
-def approve(workspace: Path, gate: str) -> None:
+def approve(
+    workspace: Path = typer.Argument(..., help="Workspace where the approval should be recorded."),
+    gate: str = typer.Argument(..., help="Gate name to mark approved in the workspace state."),
+) -> None:
+    """Record a human approval for a named gate."""
+
     analysis_workspace = AnalysisWorkspace(workspace)
     state = analysis_workspace.load_state()
     state.approvals[gate] = True
@@ -166,6 +257,10 @@ def approve(workspace: Path, gate: str) -> None:
 
 
 @app.command("list-artifacts")
-def list_artifacts(workspace: Path) -> None:
+def list_artifacts(
+    workspace: Path = typer.Argument(..., help="Workspace whose recorded artifacts should be listed."),
+) -> None:
+    """List artifacts recorded in workspace state."""
+
     state = AnalysisWorkspace(workspace).load_state()
     console.print(json.dumps([artifact.model_dump(mode="json") for artifact in state.artifacts], indent=2))
