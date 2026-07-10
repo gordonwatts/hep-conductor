@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from pathlib import Path
 
-from .backend import MockBackend, WorkerBackend
+from .backend import WorkerBackend, backend_for_worker
 from .checks import run_check
 from .compiler import compile_workflow
 from .models import ArtifactRecord, CompiledPhase, CompiledWorkflow, WorkerInvocation, WorkflowState
@@ -19,7 +19,8 @@ def _phase_by_id(compiled: CompiledWorkflow, phase_id: str) -> CompiledPhase:
     for phase in compiled.phases:
         if phase.id == phase_id:
             return phase
-    raise ValueError(f"Unknown phase: {phase_id}")
+    known_phases = ", ".join(phase.id for phase in compiled.phases) or "none"
+    raise ValueError(f"Unknown phase: {phase_id}. Known phases: {known_phases}")
 
 
 def run_phase(
@@ -29,7 +30,6 @@ def run_phase(
     workflow: str | None = None,
     backend: WorkerBackend | None = None,
 ) -> WorkflowState:
-    backend = backend or MockBackend()
     workspace = AnalysisWorkspace(workspace_root)
     compiled = compile_workflow(workspace.resolve_pack_root(), workflow)
     state = workspace.load_state()
@@ -40,13 +40,15 @@ def run_phase(
     workspace.recorder.record("phase_started", state.analysis_id, phase_id=phase.id)
     logger.info("phase started", extra={"phase_id": phase.id, "analysis_id": state.analysis_id})
 
-    for role in phase.workers:
+    for worker in phase.workers:
+        role = worker.role
         prompt_path = workspace.prompts_dir / f"{phase.id}_{role}_001.md"
         assemble_prompt(compiled, phase, role, state, user_prompt, prompt_path)
         expected_outputs = [
             workspace.root / artifact.path for artifact in phase.produced_artifacts if artifact.path
         ]
         invocation = WorkerInvocation(
+            analysis_id=state.analysis_id,
             workflow_id=state.workflow_name,
             phase_id=phase.id,
             role=role,
@@ -55,8 +57,11 @@ def run_phase(
             allowed_read_paths=[workspace.root],
             allowed_write_paths=[workspace.root],
             expected_outputs=expected_outputs,
+            timeout_seconds=worker.timeout_seconds,
+            environment=worker.environment,
         )
-        result = backend.run_worker(invocation)
+        selected_backend = backend or backend_for_worker(worker)
+        result = selected_backend.run_worker(invocation)
         state.worker_results.append(result)
         workspace.recorder.record(
             "worker_completed",
@@ -67,7 +72,8 @@ def run_phase(
         )
         if result.status != "succeeded":
             workspace.save_state(state)
-            raise RuntimeError(f"Worker failed for phase {phase.id}: {result.error_message}")
+            transcript = f" See transcript: {result.transcript_path}" if result.transcript_path else ""
+            raise RuntimeError(f"Worker failed for phase {phase.id}: {result.error_message}.{transcript}")
 
     artifact_records = [
         ArtifactRecord(

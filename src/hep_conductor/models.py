@@ -6,7 +6,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class StrictModel(BaseModel):
@@ -22,6 +22,60 @@ class SourceInfo(StrictModel):
 
 class RoleRef(StrictModel):
     role: str
+
+
+class WorkerMountConfig(StrictModel):
+    source: str
+    target: str
+    read_only: bool = False
+
+
+class WorkerEnvironmentConfig(StrictModel):
+    provider: str
+    provider_args: list[str] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)
+    environment: dict[str, str] = Field(default_factory=dict)
+    image: str = "hep-conductor-worker:local"
+    container_workspace: str = "/workspace"
+    mounts: list[WorkerMountConfig] = Field(default_factory=list)
+    docker_args: list[str] = Field(default_factory=list)
+    docker_command: str = "docker"
+    build_context: str | None = None
+    auto_build: bool = False
+    managed_state_path: str | None = None
+    managed_state_env: str | None = None
+    profiles: dict[str, str] = Field(default_factory=dict)
+    default_profile: str | None = None
+
+
+class WorkerConfig(StrictModel):
+    role: str
+    backend: Literal["mock", "command_template", "container"] = "mock"
+    worker_environment: str | None = None
+    provider: str | None = None
+    command_template: str | None = None
+    provider_args: list[str] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)
+    environment: dict[str, str] = Field(default_factory=dict)
+    timeout_seconds: int | None = None
+    image: str = "hep-conductor-worker:local"
+    container_workspace: str = "/workspace"
+    mounts: list[WorkerMountConfig] = Field(default_factory=list)
+    docker_args: list[str] = Field(default_factory=list)
+    docker_command: str = "docker"
+    build_context: str | None = None
+    auto_build: bool = False
+    managed_state_path: str | None = None
+    managed_state_env: str | None = None
+    provider_profile: str | None = None
+    provider_profile_path: Path | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def accept_role_shorthand(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return {"role": value}
+        return value
 
 
 class ArtifactRef(StrictModel):
@@ -62,7 +116,7 @@ class PhaseModule(StrictModel):
     description: str = ""
     prompt: str
     source: SourceInfo | None = None
-    workers: list[RoleRef] = Field(default_factory=list)
+    workers: list[WorkerConfig] = Field(default_factory=list)
     requires: VariableRequirements = Field(default_factory=VariableRequirements)
     produces: ArtifactProduction = Field(default_factory=ArtifactProduction)
     reviewers: list[RoleRef] = Field(default_factory=list)
@@ -96,6 +150,7 @@ class PackManifest(StrictModel):
     roles: dict[str, str] = Field(default_factory=dict)
     policies: dict[str, str] = Field(default_factory=dict)
     schemas: dict[str, str] = Field(default_factory=dict)
+    worker_environments: dict[str, WorkerEnvironmentConfig] = Field(default_factory=dict)
 
 
 class TechnologyPolicy(StrictModel):
@@ -110,7 +165,7 @@ class CompiledPhase(StrictModel):
     name: str
     phase_dir: Path
     prompt_path: Path
-    workers: list[str]
+    workers: list[WorkerConfig]
     reviewers: list[str]
     required_artifacts: list[ArtifactRef]
     produced_artifacts: list[ArtifactRef]
@@ -130,6 +185,7 @@ class CompiledWorkflow(StrictModel):
 
 
 class WorkerInvocation(StrictModel):
+    analysis_id: str = ""
     workflow_id: str
     phase_id: str
     role: str

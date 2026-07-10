@@ -59,7 +59,8 @@ uv run hep-conductor init `
   --user-prompt-file $prompt
 ```
 
-Run the first phase with the built-in mock backend:
+Run the first phase with the configured worker backend. Scaffolded and example
+packs default to the mock backend:
 
 ```powershell
 uv run hep-conductor run-phase `
@@ -68,7 +69,15 @@ uv run hep-conductor run-phase `
 ```
 
 The mock backend does not call a real LLM. It writes placeholder output so you
-can inspect the orchestration path end to end.
+can inspect the orchestration path end to end. Backend choice lives on each
+phase worker, so different phases can use different runtimes while reusing the
+same role prompt:
+
+```yaml
+workers:
+  - role: executor
+    backend: mock
+```
 
 Useful files to inspect:
 
@@ -87,8 +96,19 @@ uv run hep-conductor status $workspace
 uv run hep-conductor list-artifacts $workspace
 ```
 
-To try the generic command-template backend, pass a command that writes the
-expected output paths. This example uses Python as the worker command:
+To try the generic command-template backend from phase configuration, set the
+worker backend and command template in `phase.yaml`. The command should consume
+the assembled prompt path and write the expected output paths:
+
+```yaml
+workers:
+  - role: executor
+    backend: command_template
+    command_template: "python worker.py {expected_outputs}"
+```
+
+For an ad hoc run, `--command-template` still overrides the configured worker
+backend. This example uses Python as the worker command:
 
 ```powershell
 $writer = "$env:TEMP\hep-conductor-write-output.py"
@@ -116,9 +136,107 @@ uv run hep-conductor run-phase `
   --command-template "python $writer {expected_outputs}"
 ```
 
-That command-template backend is the first real backend seam: later Codex,
-Claude Code, or another local agent CLI can be wired in by providing a command
-that consumes `{prompt_path}` and writes the declared `{expected_outputs}`.
+Define reusable container environments in `pack.yaml`. They centralize provider
+setup, image tags, build context, mounts, and optional build-on-first-use:
+
+```yaml
+worker_environments:
+  codex:
+    provider: codex
+    image: hep-conductor-worker:codex-local
+    auto_build: true
+    managed_state_path: /root/.codex
+    managed_state_env: CODEX_HOME
+```
+
+Create that starter entry in an editable workspace pack with:
+
+```powershell
+uv run hep-conductor add-worker-environment $workspace codex --provider codex
+```
+
+It creates `hep-conductor-worker:codex-local`, uses the conductor's bundled
+worker image context, enables build-on-first-use, and stores Codex state in a
+workspace-specific Docker volume. Run `codex login` from
+`worker-shell` once to authenticate that managed runtime. Personal Codex
+configuration, credentials, MCP servers, and SQLite state are not mounted.
+For a custom provider, add its credential mount or environment passthrough
+explicitly.
+
+Reference that environment from any phase worker. If `backend` is omitted, a
+worker with `worker_environment` becomes a container worker automatically:
+
+```yaml
+workers:
+  - role: executor
+    worker_environment: codex
+    provider_profile: strategy
+```
+
+Profiles support phase-specific tools such as MCP servers. Declare the profile
+files on the environment, then select one from the phase worker:
+
+```yaml
+worker_environments:
+  codex:
+    provider: codex
+    managed_state_path: /root/.codex
+    managed_state_env: CODEX_HOME
+    profiles:
+      strategy: provider-config/codex/strategy.config.toml
+```
+
+Build a named environment ahead of a run:
+
+```powershell
+uv run hep-conductor build-worker-image --workspace $workspace --worker-environment codex
+```
+
+`auto_build: true` is also supported. The conductor first checks whether the
+configured image tag exists locally; it builds only when the image is absent,
+so later workers using the same image do not rebuild it.
+
+Container workers run a selected provider CLI inside Docker. The image uses
+Pixi for the runtime environment and installs the `codex`, `claude`, and
+`copilot` CLIs. Credentials stay outside the image and must be passed at
+runtime with environment passthrough or Docker mounts:
+
+```yaml
+workers:
+  - role: executor
+    backend: container
+    worker_environment: codex
+    provider_args:
+      - exec
+      - --prompt
+      - "{prompt_path}"
+```
+
+The built-in provider names dispatch to `codex`, `claude` for `claude_code`,
+and `copilot` for `copilot`. Custom provider names are treated as executable
+commands inside the container. With no `provider_args`, the worker entrypoint
+uses each built-in CLI's non-interactive prompt mode. Set `provider_args` only
+when the provider needs a custom full command-line invocation.
+
+Use `worker-shell` to debug the exact container configuration a phase will use.
+It applies the selected worker's image, workspace mount, `mounts`, environment,
+environment passthrough, Docker arguments, and optional automatic image build,
+then opens `pixi run bash` without a timeout:
+
+```powershell
+uv run hep-conductor worker-shell $workspace strategy --role executor
+```
+
+For example, use the shell to run `codex login`, `codex mcp list`, `claude`, or
+`copilot login`. `${NAME}` in a mount source expands the host environment
+variable `NAME`; a missing variable is reported before Docker is started.
+
+Use the default mock worker when adding a draft phase, or opt into a named
+container environment:
+
+```powershell
+uv run hep-conductor add-phase $workspace execution --worker-environment codex
+```
 
 ## Drafting a New Workflow
 

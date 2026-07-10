@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 from textwrap import dedent
@@ -11,6 +12,10 @@ import yaml
 from .workspace import init_workspace
 
 PHASE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
+WORKER_ENVIRONMENT_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
+DEFAULT_PROVIDER_STATE: dict[str, tuple[str, str]] = {
+    "codex": ("/root/.codex", "CODEX_HOME"),
+}
 
 
 class ScaffoldError(ValueError):
@@ -25,6 +30,14 @@ def validate_phase_id(phase_id: str) -> None:
         )
 
 
+def validate_worker_environment_name(name: str) -> None:
+    if not WORKER_ENVIRONMENT_PATTERN.match(name):
+        raise ScaffoldError(
+            "Worker environment names must start with a lowercase letter and contain only "
+            "lowercase letters, digits, underscores, and hyphens"
+        )
+
+
 def write_text(path: Path, text: str, *, overwrite: bool = False) -> None:
     if path.exists() and not overwrite:
         raise ScaffoldError(f"Refusing to overwrite existing file: {path}")
@@ -36,12 +49,24 @@ def default_source_pack_path(workspace: Path | str) -> Path:
     return Path(workspace).resolve() / "workflow_source"
 
 
-def scaffold_phase(pack_root: Path, phase_id: str, *, name: str | None = None) -> None:
+def scaffold_phase(
+    pack_root: Path,
+    phase_id: str,
+    *,
+    name: str | None = None,
+    worker_environment: str | None = None,
+) -> None:
     validate_phase_id(phase_id)
     phase_name = name or phase_id.replace("_", " ").title()
     phase_dir = pack_root / "phases" / phase_id
     if phase_dir.exists():
         raise ScaffoldError(f"Phase already exists: {phase_id}")
+
+    worker_config = (
+        f"- role: executor\n          backend: container\n          worker_environment: {worker_environment}"
+        if worker_environment
+        else "- role: executor\n          backend: mock"
+    )
 
     write_text(
         phase_dir / "phase.yaml",
@@ -65,9 +90,9 @@ def scaffold_phase(pack_root: Path, phase_id: str, *, name: str | None = None) -
         prompt: prompt.md
 
         # Worker roles name prompt files from the pack-level `roles` mapping.
-        # For this scaffold, `executor` resolves to `roles/executor.md`.
+        # The default mock worker can be replaced with a named container environment.
         workers:
-          - role: executor
+        {worker_config}
 
         # Variables and artifacts the conductor expects to have available before
         # running this phase. `user_prompt` is copied into the analysis workspace
@@ -272,6 +297,7 @@ def add_phase_to_workflow(
     phase_name: str | None = None,
     pack_root: Path | str | None = None,
     workflow: str | None = None,
+    worker_environment: str | None = None,
 ) -> Path:
     workspace_path = Path(workspace).resolve()
     source_path_file = workspace_path / ".hep-conductor" / "source_pack_path.txt"
@@ -281,7 +307,13 @@ def add_phase_to_workflow(
     if not root.exists():
         raise ScaffoldError(f"Pack root does not exist: {root}")
 
-    scaffold_phase(root, phase_id, name=phase_name)
+    if worker_environment is not None:
+        manifest = yaml.safe_load((root / "pack.yaml").read_text(encoding="utf-8"))
+        environments = manifest.get("worker_environments", {}) if isinstance(manifest, dict) else {}
+        if not isinstance(environments, dict) or worker_environment not in environments:
+            raise ScaffoldError(f"Unknown worker environment '{worker_environment}' in {root / 'pack.yaml'}")
+
+    scaffold_phase(root, phase_id, name=phase_name, worker_environment=worker_environment)
     workflow_path = root / (workflow or _default_workflow(root))
     data = yaml.safe_load(workflow_path.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("workflow"), dict):
@@ -292,6 +324,74 @@ def add_phase_to_workflow(
     phases.append({"use": f"phases/{phase_id}"})
     _append_phase_reference(workflow_path, phase_id)
     return root / "phases" / phase_id
+
+
+def add_worker_environment(
+    workspace: Path | str,
+    name: str,
+    *,
+    provider: str,
+    image: str | None = None,
+    build_context: str | None = None,
+    auto_build: bool = True,
+    pack_root: Path | str | None = None,
+) -> Path:
+    """Append a named container environment to an editable pack manifest."""
+
+    validate_worker_environment_name(name)
+    workspace_path = Path(workspace).resolve()
+    source_path_file = workspace_path / ".hep-conductor" / "source_pack_path.txt"
+    root = Path(pack_root).resolve() if pack_root else default_source_pack_path(workspace_path)
+    if pack_root is None and source_path_file.exists():
+        root = Path(source_path_file.read_text(encoding="utf-8").strip()).resolve()
+    manifest_path = root / "pack.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    if not isinstance(manifest, dict):
+        raise ScaffoldError(f"Invalid pack manifest: {manifest_path}")
+    environments = manifest.get("worker_environments", {})
+    if not isinstance(environments, dict):
+        raise ScaffoldError(f"worker_environments must be a mapping in {manifest_path}")
+    if name in environments:
+        raise ScaffoldError(f"Worker environment already exists: {name}")
+
+    image_name = image or f"hep-conductor-worker:{name.replace('_', '-')}-local"
+    entry_lines = [
+        f"  {name}:",
+        f"    provider: {json.dumps(provider)}",
+        f"    image: {json.dumps(image_name)}",
+    ]
+    if build_context is not None:
+        entry_lines.append(f"    build_context: {json.dumps(build_context)}")
+    entry_lines.append(f"    auto_build: {str(auto_build).lower()}")
+    default_state = DEFAULT_PROVIDER_STATE.get(provider)
+    if default_state is not None:
+        state_path, state_env = default_state
+        entry_lines.extend(
+            [
+                f"    managed_state_path: {json.dumps(state_path)}",
+                f"    managed_state_env: {json.dumps(state_env)}",
+            ]
+        )
+    entry = "\n".join(entry_lines)
+    text = manifest_path.read_text(encoding="utf-8")
+    empty_block = re.compile(r"^worker_environments:\s*\{\}\s*$", re.MULTILINE)
+    if empty_block.search(text):
+        text = empty_block.sub(f"worker_environments:\n{entry}", text, count=1)
+    elif re.search(r"^worker_environments:\s*$", text, re.MULTILINE):
+        lines = text.splitlines(keepends=True)
+        start = next(index for index, line in enumerate(lines) if line.strip() == "worker_environments:")
+        end = start + 1
+        while end < len(lines):
+            line = lines[end]
+            if line and not line[0].isspace() and line.strip() and not line.lstrip().startswith("#"):
+                break
+            end += 1
+        lines.insert(end, f"{entry}\n")
+        text = "".join(lines)
+    else:
+        text = text.rstrip() + f"\n\nworker_environments:\n{entry}\n"
+    manifest_path.write_text(text, encoding="utf-8")
+    return manifest_path
 
 
 def _default_workflow(pack_root: Path) -> str:

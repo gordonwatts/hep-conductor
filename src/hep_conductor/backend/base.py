@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import uuid
 from abc import ABC, abstractmethod
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
-from ..models import WorkerInvocation, WorkerResult
+from ..models import WorkerConfig, WorkerInvocation, WorkerResult
 
 
 class WorkerBackend(ABC):
@@ -64,6 +65,8 @@ class CommandTemplateBackend(WorkerBackend):
                 env=env,
                 shell=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 capture_output=True,
                 timeout=invocation.timeout_seconds,
                 check=False,
@@ -90,3 +93,273 @@ class CommandTemplateBackend(WorkerBackend):
             error_message=None if completed.returncode == 0 else f"return code {completed.returncode}",
             metadata={"returncode": completed.returncode, "command": command},
         )
+
+
+class ContainerBackend(WorkerBackend):
+    def __init__(self, config: WorkerConfig):
+        self.config = config
+
+    def build_image(self) -> subprocess.CompletedProcess[str] | None:
+        if not self.config.auto_build:
+            return None
+        if worker_image_exists(self.config.image, docker_command=self.config.docker_command):
+            return None
+        return build_worker_image(
+            self.config.build_context,
+            image=self.config.image,
+            docker_command=self.config.docker_command,
+        )
+
+    def run_worker(self, invocation: WorkerInvocation) -> WorkerResult:
+        invocation_id = str(uuid.uuid4())
+        transcript = invocation.workspace_path / "logs" / f"{invocation.phase_id}_{invocation.role}_{invocation_id}.log"
+        transcript.parent.mkdir(parents=True, exist_ok=True)
+        command = self._docker_run_command(invocation)
+        configured_environment = self.config.environment | invocation.environment
+        env = os.environ.copy()
+        env.update(configured_environment)
+        build = self.build_image()
+        if build is not None:
+            if build.returncode != 0:
+                transcript.write_text(
+                    f"$ {' '.join(build.args)}\n\nSTDOUT\n{build.stdout}\n\nSTDERR\n{build.stderr}",
+                    encoding="utf-8",
+                )
+                return WorkerResult(
+                    status="failed",
+                    invocation_id=invocation_id,
+                    transcript_path=transcript,
+                    error_message=f"docker build returned {build.returncode}",
+                    metadata={"returncode": build.returncode, "command": list(build.args)},
+                )
+        try:
+            completed = subprocess.run(
+                command,
+                cwd=invocation.workspace_path,
+                env=env,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                capture_output=True,
+                timeout=invocation.timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            transcript.write_text(str(exc), encoding="utf-8")
+            return WorkerResult(
+                status="timeout",
+                invocation_id=invocation_id,
+                transcript_path=transcript,
+                error_message=str(exc),
+                metadata={"command": command},
+            )
+        transcript.write_text(
+            f"$ {' '.join(command)}\n\nSTDOUT\n{completed.stdout}\n\nSTDERR\n{completed.stderr}",
+            encoding="utf-8",
+        )
+        produced = [path for path in invocation.expected_outputs if path.exists()]
+        return WorkerResult(
+            status="succeeded" if completed.returncode == 0 else "failed",
+            invocation_id=invocation_id,
+            transcript_path=transcript,
+            produced_outputs=produced,
+            modified_files=produced,
+            error_message=None if completed.returncode == 0 else f"return code {completed.returncode}",
+            metadata={
+                "returncode": completed.returncode,
+                "command": command,
+                "backend": "container",
+                "provider": self.config.provider,
+                "image": self.config.image,
+            },
+        )
+
+    def _docker_run_command(self, invocation: WorkerInvocation) -> list[str]:
+        workspace = invocation.workspace_path.resolve()
+        container_prompt = self._container_path(invocation.prompt_path, workspace)
+        container_outputs = [self._container_path(path, workspace) for path in invocation.expected_outputs]
+        command = self._docker_command_prefix(
+            workspace,
+            invocation.environment,
+            analysis_id=invocation.analysis_id,
+        )
+        command.extend(
+            [
+                "--env",
+                f"HEP_CONDUCTOR_PROMPT_PATH={container_prompt}",
+                "--env",
+                f"HEP_CONDUCTOR_EXPECTED_OUTPUTS={' '.join(container_outputs)}",
+                "--env",
+                f"HEP_CONDUCTOR_PHASE_ID={invocation.phase_id}",
+                "--env",
+                f"HEP_CONDUCTOR_ROLE={invocation.role}",
+            ]
+        )
+        if self.config.provider:
+            command.extend(["--env", f"HEP_CONDUCTOR_PROVIDER={self.config.provider}"])
+        command.append(self.config.image)
+        command.extend(self._provider_args(container_prompt, container_outputs, invocation))
+        return command
+
+    def shell_command(self, workspace_path: Path, analysis_id: str) -> list[str]:
+        """Build an interactive shell command using this worker's runtime configuration."""
+
+        workspace = workspace_path.resolve()
+        command = self._docker_command_prefix(workspace, analysis_id=analysis_id)
+        if self.config.provider:
+            command.extend(["--env", f"HEP_CONDUCTOR_PROVIDER={self.config.provider}"])
+        command.extend(
+            [
+                "--env",
+                "HEP_CONDUCTOR_INTERACTIVE_SHELL=1",
+                "--interactive",
+                "--tty",
+                self.config.image,
+            ]
+        )
+        return command
+
+    def run_shell(self, workspace_path: Path, analysis_id: str) -> subprocess.CompletedProcess[str]:
+        """Open an interactive shell without a worker timeout or captured output."""
+
+        return subprocess.run(self.shell_command(workspace_path, analysis_id), check=False, text=True)
+
+    def _docker_command_prefix(
+        self,
+        workspace: Path,
+        invocation_environment: dict[str, str] | None = None,
+        analysis_id: str | None = None,
+    ) -> list[str]:
+        command = [
+            self.config.docker_command,
+            "run",
+            "--rm",
+            "--workdir",
+            self.config.container_workspace,
+            "--volume",
+            f"{workspace}:{self.config.container_workspace}",
+        ]
+        for key in self.config.env_passthrough:
+            if key in os.environ:
+                command.extend(["--env", key])
+        configured_environment = self.config.environment | (invocation_environment or {})
+        for key, value in configured_environment.items():
+            command.extend(["--env", f"{key}={value}"])
+        for mount in self.config.mounts:
+            source = self._expand_mount_source(mount.source)
+            if not Path(source).exists():
+                raise ValueError(f"Mount source does not exist: {source}")
+            mount_value = f"{source}:{mount.target}"
+            if mount.read_only:
+                mount_value += ":ro"
+            command.extend(["--volume", mount_value])
+        if self.config.managed_state_path is not None:
+            if analysis_id is None:
+                raise ValueError("Managed provider state requires an analysis ID")
+            command.extend(
+                [
+                    "--volume",
+                    f"{self._managed_volume_name(analysis_id)}:{self.config.managed_state_path}",
+                ]
+            )
+            if self.config.managed_state_env is not None:
+                command.extend(["--env", f"{self.config.managed_state_env}={self.config.managed_state_path}"])
+        if self.config.provider_profile_path is not None:
+            command.extend(
+                [
+                    "--volume",
+                    f"{self.config.provider_profile_path}:/opt/hep-conductor-profiles/profile.config.toml:ro",
+                    "--env",
+                    f"HEP_CONDUCTOR_PROVIDER_PROFILE={self.config.provider_profile or ''}",
+                    "--env",
+                    f"HEP_CONDUCTOR_PROVIDER_STATE_PATH={self.config.managed_state_path or ''}",
+                ]
+            )
+        command.extend(self.config.docker_args)
+        return command
+
+    def _managed_volume_name(self, analysis_id: str) -> str:
+        identity = self.config.worker_environment or self.config.provider or self.config.role
+        slug = re.sub(r"[^a-z0-9_.-]+", "-", f"{analysis_id}-{identity}".lower()).strip("-.")
+        return f"hep-conductor-{slug}"
+
+    @staticmethod
+    def _expand_mount_source(source: str) -> str:
+        def replace(match: re.Match[str]) -> str:
+            variable = match.group(1)
+            if variable not in os.environ:
+                raise ValueError(f"Mount source references unset environment variable: {variable}")
+            return os.environ[variable]
+
+        expanded = re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}", replace, source)
+        return os.path.expanduser(expanded)
+
+    def _container_path(self, host_path: Path, workspace: Path) -> str:
+        relative = host_path.resolve().relative_to(workspace)
+        return str(PurePosixPath(self.config.container_workspace, *relative.parts))
+
+    def _provider_args(
+        self,
+        prompt_path: str,
+        expected_outputs: list[str],
+        invocation: WorkerInvocation,
+    ) -> list[str]:
+        placeholders = {
+            "prompt_path": prompt_path,
+            "workspace_path": self.config.container_workspace,
+            "phase_id": invocation.phase_id,
+            "role": invocation.role,
+            "expected_outputs": " ".join(expected_outputs),
+        }
+        if self.config.provider_args:
+            return [arg.format(**placeholders) for arg in self.config.provider_args]
+        return []
+
+
+def build_worker_image(
+    build_context: str | Path | None = None,
+    *,
+    image: str = "hep-conductor-worker:local",
+    docker_command: str = "docker",
+) -> subprocess.CompletedProcess[str]:
+    context = Path(build_context) if build_context else Path(__file__).resolve().parents[3] / "docker" / "worker"
+    command = [docker_command, "build", "-t", image, str(context)]
+    if not context.exists():
+        return subprocess.CompletedProcess(
+            command,
+            2,
+            "",
+            f"Docker build context does not exist: {context}",
+        )
+    return subprocess.run(
+        command,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+
+
+def worker_image_exists(image: str, *, docker_command: str = "docker") -> bool:
+    completed = subprocess.run(
+        [docker_command, "image", "inspect", image],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        capture_output=True,
+        check=False,
+    )
+    return completed.returncode == 0
+
+
+def backend_for_worker(worker: WorkerConfig) -> WorkerBackend:
+    if worker.backend == "mock":
+        return MockBackend()
+    if worker.backend == "command_template":
+        if worker.command_template is None:
+            raise ValueError(f"Worker '{worker.role}' uses command_template but did not set command_template")
+        return CommandTemplateBackend(worker.command_template)
+    if worker.backend == "container":
+        return ContainerBackend(worker)
+    raise ValueError(f"Unknown worker backend: {worker.backend}")

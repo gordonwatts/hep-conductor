@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from .loader import PackLoadError, PackLoader
-from .models import CheckConfig, CompiledPhase, CompiledWorkflow, GateConfig
+from .models import (
+    CheckConfig,
+    CompiledPhase,
+    CompiledWorkflow,
+    GateConfig,
+    WorkerConfig,
+    WorkerEnvironmentConfig,
+)
 
 
 BUILTIN_CHECKS: dict[str, CheckConfig] = {
@@ -42,6 +50,52 @@ def _gate(value: GateConfig | str) -> GateConfig:
     return configured
 
 
+def _resolve_worker_environment(
+    worker: WorkerConfig,
+    worker_environments: dict[str, WorkerEnvironmentConfig],
+    pack_root: Path,
+) -> WorkerConfig:
+    if worker.worker_environment is None:
+        return worker
+    configured = worker_environments.get(worker.worker_environment)
+    if configured is None:
+        raise PackLoadError(f"Unknown worker environment '{worker.worker_environment}'")
+    resolved: dict[str, Any] = configured.model_dump(exclude={"profiles", "default_profile"})
+    if configured.build_context is not None:
+        context = Path(configured.build_context)
+        resolved["build_context"] = str(
+            context.resolve() if context.is_absolute() else (pack_root / context).resolve()
+        )
+    worker_values = worker.model_dump(exclude_unset=True)
+    for field in ["environment", "env_passthrough", "mounts", "docker_args"]:
+        if field in worker_values:
+            if field == "environment":
+                resolved[field] = resolved[field] | worker_values[field]
+            else:
+                resolved[field] = resolved[field] + worker_values[field]
+            del worker_values[field]
+    resolved.update(worker_values)
+    resolved["backend"] = worker_values.get("backend", "container")
+    profile = worker_values.get("provider_profile", configured.default_profile)
+    if profile is not None:
+        profile_source = configured.profiles.get(profile)
+        if profile_source is None:
+            raise PackLoadError(
+                f"Worker environment '{worker.worker_environment}' has no profile '{profile}'"
+            )
+        profile_path = Path(profile_source)
+        resolved_profile_path = (
+            profile_path.resolve() if profile_path.is_absolute() else (pack_root / profile_path).resolve()
+        )
+        if not resolved_profile_path.exists():
+            raise PackLoadError(
+                f"Worker environment profile does not exist: {resolved_profile_path}"
+            )
+        resolved["provider_profile"] = profile
+        resolved["provider_profile_path"] = str(resolved_profile_path)
+    return WorkerConfig.model_validate(resolved)
+
+
 def compile_workflow(pack_root: Path | str, workflow: str | None = None) -> CompiledWorkflow:
     loader = PackLoader(pack_root)
     manifest = loader.load_manifest()
@@ -75,7 +129,15 @@ def compile_workflow(pack_root: Path | str, workflow: str | None = None) -> Comp
                 output_paths.add(artifact.path)
             produced[artifact.name] = artifact.type
 
-        roles = [worker.role for worker in phase.workers]
+        workers = [
+            _resolve_worker_environment(worker, manifest.worker_environments, loader.pack_root)
+            for worker in phase.workers
+        ]
+        for worker in workers:
+            if worker.backend == "container" and worker.provider is None:
+                raise PackLoadError(f"Container worker '{worker.role}' must set provider or worker_environment")
+
+        roles = [worker.role for worker in workers]
         reviewers = [reviewer.role for reviewer in phase.reviewers]
         for role in roles + reviewers:
             role_paths.setdefault(role, loader.resolve_role(role))
@@ -86,7 +148,7 @@ def compile_workflow(pack_root: Path | str, workflow: str | None = None) -> Comp
                 name=phase.name,
                 phase_dir=phase_dir,
                 prompt_path=prompt_path,
-                workers=roles,
+                workers=workers,
                 reviewers=reviewers,
                 required_artifacts=phase.requires.artifacts,
                 produced_artifacts=phase.produces.artifacts,

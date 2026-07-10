@@ -52,7 +52,15 @@ def run_check(check: CheckConfig, workspace: Path, phase: CompiledPhase, state: 
     if check.type == "configured_command_runs":
         if not check.command:
             return CheckResult(id=check_id, type=check.type, passed=False, message="command required")
-        completed = subprocess.run(check.command, cwd=workspace, shell=True, text=True, capture_output=True)
+        completed = subprocess.run(
+            check.command,
+            cwd=workspace,
+            shell=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            capture_output=True,
+        )
         return CheckResult(
             id=check_id,
             type=check.type,

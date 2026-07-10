@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 import typer
+import yaml
 from typer.testing import CliRunner
 
-from hep_conductor.backend import CommandTemplateBackend, MockBackend
+from hep_conductor.backend import CommandTemplateBackend, ContainerBackend, MockBackend, build_worker_image
 from hep_conductor.cli import _resolve_user_prompt, app
 from hep_conductor.compiler import compile_workflow
 from hep_conductor.engine import run_phase
 from hep_conductor.loader import PackLoadError
-from hep_conductor.scaffold import add_phase_to_workflow, scaffold_workspace
+from hep_conductor.models import WorkerConfig, WorkerInvocation, WorkerMountConfig
+from hep_conductor.scaffold import add_phase_to_workflow, add_worker_environment, scaffold_workspace
 from hep_conductor.workspace import AnalysisWorkspace, init_workspace
 
 
@@ -131,8 +135,135 @@ def test_compile_workflow_resolves_pack(tmp_path: Path) -> None:
     compiled = compile_workflow(pack)
     assert compiled.pack.name == "fake-pack"
     assert [phase.id for phase in compiled.phases] == ["strategy", "documentation"]
+    assert compiled.phases[0].workers[0].role == "executor"
+    assert compiled.phases[0].workers[0].backend == "mock"
     assert compiled.technology_policy is not None
     assert "uproot" in compiled.technology_policy.dependencies
+
+
+def test_worker_config_accepts_role_shorthand_and_explicit_backend() -> None:
+    shorthand = WorkerConfig.model_validate("executor")
+    explicit = WorkerConfig.model_validate(
+        {
+            "role": "executor",
+            "backend": "container",
+            "provider": "codex",
+            "provider_args": ["exec", "--prompt", "{prompt_path}"],
+        }
+    )
+
+    assert shorthand.role == "executor"
+    assert shorthand.backend == "mock"
+    assert explicit.backend == "container"
+    assert explicit.provider == "codex"
+
+
+def test_worker_environment_resolves_to_container_worker(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    manifest = pack / "pack.yaml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + """
+worker_environments:
+  codex:
+    provider: codex
+    image: hep-codex:local
+    build_context: docker/worker
+    auto_build: true
+    environment:
+      MODEL: gpt-5
+""",
+        encoding="utf-8",
+    )
+    phase_yaml = pack / "phases/strategy/phase.yaml"
+    phase_yaml.write_text(
+        phase_yaml.read_text(encoding="utf-8").replace(
+            "  - role: executor", "  - role: executor\n    worker_environment: codex"
+        ),
+        encoding="utf-8",
+    )
+
+    compiled = compile_workflow(pack)
+    worker = compiled.phases[0].workers[0]
+
+    assert worker.backend == "container"
+    assert worker.provider == "codex"
+    assert worker.image == "hep-codex:local"
+    assert worker.auto_build is True
+    assert worker.environment == {"MODEL": "gpt-5"}
+    assert worker.build_context == str((pack / "docker/worker").resolve())
+
+
+def test_worker_environment_resolves_phase_profile(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    profile = pack / "provider-config/codex/strategy.config.toml"
+    write(profile, "model = 'gpt-5'\n")
+    manifest = pack / "pack.yaml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + """
+worker_environments:
+  codex:
+    provider: codex
+    managed_state_path: /root/.codex
+    managed_state_env: CODEX_HOME
+    profiles:
+      strategy: provider-config/codex/strategy.config.toml
+""",
+        encoding="utf-8",
+    )
+    phase_yaml = pack / "phases/strategy/phase.yaml"
+    phase_yaml.write_text(
+        phase_yaml.read_text(encoding="utf-8").replace(
+            "  - role: executor",
+            "  - role: executor\n    worker_environment: codex\n    provider_profile: strategy",
+        ),
+        encoding="utf-8",
+    )
+
+    worker = compile_workflow(pack).phases[0].workers[0]
+
+    assert worker.provider_profile == "strategy"
+    assert worker.provider_profile_path == profile.resolve()
+
+
+def test_container_backend_uses_workspace_managed_state_volume(tmp_path: Path) -> None:
+    profile = tmp_path / "strategy.config.toml"
+    profile.write_text("model = 'gpt-5'\n", encoding="utf-8")
+    backend = ContainerBackend(
+        WorkerConfig(
+            role="executor",
+            backend="container",
+            worker_environment="codex",
+            provider="codex",
+            image="hep-test:local",
+            managed_state_path="/root/.codex",
+            managed_state_env="CODEX_HOME",
+            provider_profile="strategy",
+            provider_profile_path=profile,
+        )
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    prompt = workspace / "prompts/prompt.md"
+    prompt.parent.mkdir()
+    prompt.write_text("Prompt", encoding="utf-8")
+
+    command = backend._docker_run_command(
+        WorkerInvocation(
+            analysis_id="analysis-011",
+            workflow_id="tiny",
+            phase_id="strategy",
+            role="executor",
+            prompt_path=prompt,
+            workspace_path=workspace,
+        )
+    )
+
+    assert "hep-conductor-analysis-011-codex:/root/.codex" in command
+    assert "CODEX_HOME=/root/.codex" in command
+    assert f"{profile}:/opt/hep-conductor-profiles/profile.config.toml:ro" in command
+    assert "HEP_CONDUCTOR_PROVIDER_PROFILE=strategy" in command
 
 
 def test_compile_workflow_rejects_missing_artifact(tmp_path: Path) -> None:
@@ -185,6 +316,263 @@ def test_command_template_backend_creates_expected_output(tmp_path: Path) -> Non
     assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == "from command\n"
 
 
+def test_phase_worker_config_selects_command_template_backend(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    script = tmp_path / "write_outputs.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "for arg in sys.argv[1:]: pathlib.Path(arg).write_text('from configured backend\\n')\n",
+        encoding="utf-8",
+    )
+    phase_yaml = pack / "phases/strategy/phase.yaml"
+    phase_yaml.write_text(
+        phase_yaml.read_text(encoding="utf-8").replace(
+            "workers:\n  - role: executor",
+            "workers:\n"
+            "  - role: executor\n"
+            "    backend: command_template\n"
+            f"    command_template: '\"{sys.executable}\" \"{script}\" {{expected_outputs}}'",
+        ),
+        encoding="utf-8",
+    )
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-004", "Prompt")
+
+    state = run_phase(workspace.root, "strategy")
+
+    assert state.worker_results[-1].status == "succeeded"
+    assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == (
+        "from configured backend\n"
+    )
+
+
+def test_different_phases_can_use_different_configured_backends(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    script = tmp_path / "write_outputs.py"
+    script.write_text(
+        "import pathlib, sys\n"
+        "for arg in sys.argv[1:]: pathlib.Path(arg).write_text('documentation command\\n')\n",
+        encoding="utf-8",
+    )
+    phase_yaml = pack / "phases/documentation/phase.yaml"
+    phase_yaml.write_text(
+        phase_yaml.read_text(encoding="utf-8").replace(
+            "workers:\n  - role: executor",
+            "workers:\n"
+            "  - role: executor\n"
+            "    backend: command_template\n"
+            f"    command_template: '\"{sys.executable}\" \"{script}\" {{expected_outputs}}'",
+        ),
+        encoding="utf-8",
+    )
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-005", "Prompt")
+
+    run_phase(workspace.root, "strategy")
+    state = run_phase(workspace.root, "documentation")
+
+    assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == (
+        "mock worker output\n"
+    )
+    assert (workspace.root / "outputs/final.md").read_text(encoding="utf-8") == (
+        "documentation command\n"
+    )
+    assert [result.status for result in state.worker_results] == ["succeeded", "succeeded"]
+
+
+def test_container_backend_builds_docker_command_and_captures_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = make_pack(tmp_path)
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-006", "Prompt")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        cwd = Path(kwargs["cwd"])
+        (cwd / "outputs/strategy.md").write_text("from container\n", encoding="utf-8")
+        return subprocess.CompletedProcess(command, 0, "container stdout", "")
+
+    monkeypatch.setattr("hep_conductor.backend.base.subprocess.run", fake_run)
+    backend = ContainerBackend(
+        WorkerConfig(
+            role="executor",
+            backend="container",
+            provider="codex",
+            image="hep-test:local",
+            env_passthrough=["PATH"],
+            environment={"EXTRA": "1"},
+            provider_args=["exec", "--prompt", "{prompt_path}", "--outputs", "{expected_outputs}"],
+        )
+    )
+
+    state = run_phase(workspace.root, "strategy", backend=backend)
+
+    command = commands[0]
+    assert command[:3] == ["docker", "run", "--rm"]
+    assert "hep-test:local" in command
+    assert "HEP_CONDUCTOR_PROVIDER=codex" in command
+    assert "EXTRA=1" in command
+    assert "/workspace/prompts/strategy_executor_001.md" in command
+    assert "/workspace/outputs/strategy.md" in command
+    assert state.worker_results[-1].metadata["backend"] == "container"
+    assert (workspace.root / "outputs/strategy.md").read_text(encoding="utf-8") == "from container\n"
+
+
+def test_container_backend_uses_entrypoint_default_without_provider_args(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-008", "Prompt")
+    backend = ContainerBackend(
+        WorkerConfig(role="executor", backend="container", provider="codex", image="hep-test:local")
+    )
+    command = backend._docker_run_command(
+        WorkerInvocation(
+            workflow_id="tiny",
+            phase_id="strategy",
+            role="executor",
+            prompt_path=workspace.prompts_dir / "strategy_executor_001.md",
+            workspace_path=workspace.root,
+            expected_outputs=[workspace.root / "outputs/strategy.md"],
+        )
+    )
+
+    assert command[-1] == "hep-test:local"
+
+
+def test_container_backend_shell_uses_configured_mounts_and_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codex_home = tmp_path / "codex-home"
+    codex_home.mkdir()
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    backend = ContainerBackend(
+        WorkerConfig(
+            role="executor",
+            backend="container",
+            provider="codex",
+            image="hep-test:local",
+            env_passthrough=["PATH"],
+            environment={"EXTRA": "1"},
+            mounts=[
+                WorkerMountConfig(
+                    source="${CODEX_HOME}", target="/root/.codex", read_only=False
+                )
+            ],
+        )
+    )
+
+    command = backend.shell_command(tmp_path / "workspace", "analysis-test")
+
+    assert command[:3] == ["docker", "run", "--rm"]
+    assert "HEP_CONDUCTOR_PROVIDER=codex" in command
+    assert "EXTRA=1" in command
+    assert f"{codex_home}:/root/.codex" in command
+    assert command[-5:] == [
+        "--env",
+        "HEP_CONDUCTOR_INTERACTIVE_SHELL=1",
+        "--interactive",
+        "--tty",
+        "hep-test:local",
+    ]
+
+
+def test_container_auto_build_skips_existing_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("hep_conductor.backend.base.subprocess.run", fake_run)
+    backend = ContainerBackend(
+        WorkerConfig(role="executor", backend="container", provider="codex", auto_build=True)
+    )
+
+    assert backend.build_image() is None
+    assert commands == [["docker", "image", "inspect", "hep-conductor-worker:local"]]
+
+
+def test_container_auto_build_builds_missing_image(monkeypatch: pytest.MonkeyPatch) -> None:
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 1 if command[1:3] == ["image", "inspect"] else 0, "", "")
+
+    monkeypatch.setattr("hep_conductor.backend.base.subprocess.run", fake_run)
+    backend = ContainerBackend(
+        WorkerConfig(role="executor", backend="container", provider="codex", auto_build=True)
+    )
+
+    completed = backend.build_image()
+
+    assert completed is not None
+    assert commands == [
+        ["docker", "image", "inspect", "hep-conductor-worker:local"],
+        ["docker", "build", "-t", "hep-conductor-worker:local", str(Path(__file__).resolve().parents[1] / "docker/worker")],
+    ]
+
+
+def test_build_worker_image_reports_missing_explicit_context(tmp_path: Path) -> None:
+    completed = build_worker_image(tmp_path / "missing-context", image="hep-test:local")
+
+    assert completed.returncode == 2
+    assert "Docker build context does not exist" in completed.stderr
+
+
+def test_cli_worker_shell_resolves_configured_container_worker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pack = make_pack(tmp_path)
+    phase_yaml = pack / "phases/strategy/phase.yaml"
+    phase_yaml.write_text(
+        phase_yaml.read_text(encoding="utf-8").replace(
+            "  - role: executor", "  - role: executor\n    backend: container\n    provider: codex"
+        ),
+        encoding="utf-8",
+    )
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-007", "Prompt")
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(command)
+        return subprocess.CompletedProcess(command, 0, "", "")
+
+    monkeypatch.setattr("hep_conductor.backend.base.subprocess.run", fake_run)
+    runner = CliRunner()
+
+    result = runner.invoke(app, ["worker-shell", str(workspace.root), "strategy", "--role", "executor"])
+
+    assert result.exit_code == 0
+    assert commands[0][-5:] == [
+        "--env",
+        "HEP_CONDUCTOR_INTERACTIVE_SHELL=1",
+        "--interactive",
+        "--tty",
+        "hep-conductor-worker:local",
+    ]
+
+
+def test_worker_shell_unknown_phase_lists_known_phases(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-009", "Prompt")
+    runner = CliRunner()
+
+    result = runner.invoke(app, ["worker-shell", str(workspace.root), "stratgy", "--role", "executor"])
+
+    assert result.exit_code != 0
+    assert "Known phases: strategy, documentation" in result.output
+
+
+def test_worker_shell_unknown_role_lists_known_roles(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-010", "Prompt")
+    runner = CliRunner()
+
+    result = runner.invoke(app, ["worker-shell", str(workspace.root), "strategy", "--role", "codex"])
+
+    assert result.exit_code != 0
+    assert "Known roles: executor" in result.output
+
+
 def test_state_can_be_loaded_after_run(tmp_path: Path) -> None:
     pack = make_pack(tmp_path)
     workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-003", "Prompt")
@@ -226,6 +614,56 @@ def test_add_phase_appends_dummy_to_draft_workflow(tmp_path: Path) -> None:
     compiled = compile_workflow(pack)
     assert [phase.id for phase in compiled.phases] == ["first_phase", "second_phase"]
     assert compiled.phases[1].produced_artifacts[0].path == "outputs/second_phase/DUMMY.md"
+
+
+def test_add_phase_can_use_named_worker_environment(tmp_path: Path) -> None:
+    workspace, pack = scaffold_workspace(
+        tmp_path / "draft",
+        analysis_id="draft-004",
+        user_prompt="Start a new workflow",
+        phase_id="first_phase",
+    )
+    manifest = pack / "pack.yaml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8")
+        + """
+worker_environments:
+  codex:
+    provider: codex
+    image: hep-codex:local
+""",
+        encoding="utf-8",
+    )
+
+    add_phase_to_workflow(workspace, "container_phase", worker_environment="codex")
+
+    phase_yaml = (pack / "phases/container_phase/phase.yaml").read_text(encoding="utf-8")
+    assert "backend: container" in phase_yaml
+    assert "worker_environment: codex" in phase_yaml
+    assert compile_workflow(pack).phases[1].workers[0].backend == "container"
+
+
+def test_add_worker_environment_appends_valid_container_spec(tmp_path: Path) -> None:
+    workspace, pack = scaffold_workspace(
+        tmp_path / "draft",
+        analysis_id="draft-005",
+        user_prompt="Start a new workflow",
+        phase_id="first_phase",
+    )
+
+    manifest_path = add_worker_environment(workspace, "codex", provider="codex")
+
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    assert manifest_path == pack / "pack.yaml"
+    assert manifest["worker_environments"]["codex"] == {
+        "provider": "codex",
+        "image": "hep-conductor-worker:codex-local",
+        "auto_build": True,
+        "managed_state_path": "/root/.codex",
+        "managed_state_env": "CODEX_HOME",
+    }
+    add_phase_to_workflow(workspace, "container_phase", worker_environment="codex")
+    assert compile_workflow(pack).phases[1].workers[0].provider == "codex"
 
 
 def test_scaffold_files_explain_prompt_and_config_roles(tmp_path: Path) -> None:
@@ -273,9 +711,12 @@ def test_cli_help_documents_commands_and_arguments() -> None:
     for command in [
         "validate-pack",
         "validate-workflow",
+        "build-worker-image",
+        "worker-shell",
         "init",
         "scaffold-workspace",
         "add-phase",
+        "add-worker-environment",
         "run-phase",
         "run",
         "resume",
@@ -292,3 +733,16 @@ def test_cli_help_documents_commands_and_arguments() -> None:
     assert "Phase ID to execute." in run_phase_help.output
     assert "Optional workflow path inside the linked pack" in run_phase_help.output
     assert "--command-template" in run_phase_help.output
+    assert "--backend" in run_phase_help.output
+
+    worker_shell_help = runner.invoke(app, ["worker-shell", "--help"])
+    assert worker_shell_help.exit_code == 0
+    assert "Open an interactive shell matching one configured container worker." in worker_shell_help.output
+
+    add_phase_help = runner.invoke(app, ["add-phase", "--help"])
+    assert add_phase_help.exit_code == 0
+    assert "--worker-environment" in add_phase_help.output
+
+    add_environment_help = runner.invoke(app, ["add-worker-environment", "--help"])
+    assert add_environment_help.exit_code == 0
+    assert "--provider" in add_environment_help.output

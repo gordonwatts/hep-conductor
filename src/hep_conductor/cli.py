@@ -9,18 +9,47 @@ from pathlib import Path
 import typer
 from rich.console import Console
 
-from .backend import CommandTemplateBackend, MockBackend
+from .backend import CommandTemplateBackend, ContainerBackend, MockBackend, WorkerBackend, build_worker_image
 from .compiler import compile_workflow
 from .engine import run_all, run_phase as run_one_phase
-from .scaffold import add_phase_to_workflow, scaffold_workspace
+from .models import WorkerConfig
+from .scaffold import add_phase_to_workflow, add_worker_environment, scaffold_workspace
 from .workspace import AnalysisWorkspace, init_workspace
 
 app = typer.Typer(no_args_is_help=True)
 console = Console()
 
 
-def _backend(command_template: str | None) -> CommandTemplateBackend | MockBackend:
-    return CommandTemplateBackend(command_template) if command_template else MockBackend()
+def _backend_override(
+    backend: str | None,
+    command_template: str | None,
+    provider: str | None,
+    image: str,
+    provider_args: list[str] | None,
+) -> WorkerBackend | None:
+    if command_template:
+        if backend not in (None, "command_template"):
+            raise typer.BadParameter("Use --command-template only with --backend command_template")
+        return CommandTemplateBackend(command_template)
+    if backend is None:
+        return None
+    if backend == "mock":
+        return MockBackend()
+    if backend == "command_template":
+        raise typer.BadParameter("--backend command_template requires --command-template")
+    if backend == "container":
+        if provider is None:
+            raise typer.BadParameter("--backend container requires --provider")
+        return ContainerBackend(
+            WorkerConfig(
+                role="override",
+                backend="container",
+                provider=provider,
+                image=image,
+                provider_args=provider_args or [],
+            )
+        )
+    raise typer.BadParameter(f"Unknown backend: {backend}")
 
 
 def _resolve_user_prompt(user_prompt: str | None, user_prompt_file: Path | None) -> str:
@@ -33,6 +62,39 @@ def _resolve_user_prompt(user_prompt: str | None, user_prompt_file: Path | None)
     if user_prompt is not None:
         return user_prompt
     raise typer.BadParameter("Provide --user-prompt or --user-prompt-file")
+
+
+def _container_worker_for_phase(
+    workspace_path: Path,
+    phase_id: str,
+    role: str,
+    workflow: str | None,
+) -> ContainerBackend:
+    workspace = AnalysisWorkspace(workspace_path)
+    compiled = compile_workflow(workspace.resolve_pack_root(), workflow)
+    phase = next((candidate for candidate in compiled.phases if candidate.id == phase_id), None)
+    if phase is None:
+        known_phases = ", ".join(candidate.id for candidate in compiled.phases) or "none"
+        typer.echo(f"Error: Unknown phase: {phase_id}. Known phases: {known_phases}", err=True)
+        raise typer.Exit(2)
+    workers = [worker for worker in phase.workers if worker.role == role]
+    if not workers:
+        known_roles = ", ".join(worker.role for worker in phase.workers) or "none"
+        typer.echo(
+            f"Error: Phase '{phase_id}' has no worker with role '{role}'. Known roles: {known_roles}",
+            err=True,
+        )
+        raise typer.Exit(2)
+    if len(workers) > 1:
+        raise typer.BadParameter(
+            f"Phase '{phase_id}' has multiple workers with role '{role}'; use distinct role names."
+        )
+    worker = workers[0]
+    if worker.backend != "container":
+        raise typer.BadParameter(
+            f"Worker '{role}' in phase '{phase_id}' uses backend '{worker.backend}', not container."
+        )
+    return ContainerBackend(worker)
 
 
 @app.callback()
@@ -64,6 +126,78 @@ def validate_workflow(
 
     compiled = compile_workflow(pack, workflow)
     console.print(f"Valid workflow: {compiled.workflow.workflow.name} ({len(compiled.phases)} phases)")
+
+
+@app.command("build-worker-image")
+def build_worker_image_command(
+    image: str = typer.Option(
+        "hep-conductor-worker:local",
+        "--image",
+        help="Docker image tag to build for container workers.",
+    ),
+    context: Path | None = typer.Option(
+        None,
+        "--context",
+        help="Docker build context. Defaults to the bundled docker/worker image.",
+    ),
+    docker_command: str = typer.Option("docker", "--docker-command", help="Docker executable to run."),
+    workspace: Path | None = typer.Option(
+        None,
+        "--workspace",
+        help="Workspace whose pack defines --worker-environment.",
+    ),
+    worker_environment: str | None = typer.Option(
+        None,
+        "--worker-environment",
+        help="Named container environment from the workspace pack to build.",
+    ),
+) -> None:
+    """Build the local Docker image used by container workers."""
+
+    if (workspace is None) != (worker_environment is None):
+        raise typer.BadParameter("Use --workspace and --worker-environment together")
+    if workspace is not None and worker_environment is not None:
+        compiled = compile_workflow(AnalysisWorkspace(workspace).resolve_pack_root())
+        environment = compiled.pack.worker_environments.get(worker_environment)
+        if environment is None:
+            raise typer.BadParameter(f"Unknown worker environment: {worker_environment}")
+        image = environment.image
+        context = Path(environment.build_context) if environment.build_context else None
+        docker_command = environment.docker_command
+    completed = build_worker_image(context, image=image, docker_command=docker_command)
+    if completed.returncode != 0:
+        console.print(completed.stdout)
+        console.print(completed.stderr)
+        raise typer.Exit(completed.returncode)
+    console.print(f"Built worker image: {image}")
+
+
+@app.command("worker-shell")
+def worker_shell(
+    workspace: Path = typer.Argument(..., help="Workspace whose configured worker should be opened."),
+    phase_id: str = typer.Argument(..., help="Phase ID containing the configured container worker."),
+    role: str = typer.Option(..., "--role", help="Role of the container worker to debug."),
+    workflow: str | None = typer.Option(
+        None,
+        "--workflow",
+        help="Optional workflow path inside the linked pack.",
+    ),
+) -> None:
+    """Open an interactive shell matching one configured container worker."""
+
+    backend = _container_worker_for_phase(workspace, phase_id, role, workflow)
+    build = backend.build_image()
+    if build is not None and build.returncode != 0:
+        console.print(build.stdout)
+        console.print(build.stderr)
+        raise typer.Exit(build.returncode)
+    console.print(
+        "Opening worker shell. Log in here to authenticate the workspace-managed provider runtime."
+    )
+    analysis_workspace = AnalysisWorkspace(workspace)
+    completed = backend.run_shell(analysis_workspace.root, analysis_workspace.load_state().analysis_id)
+    if completed.returncode != 0:
+        raise typer.Exit(completed.returncode)
 
 
 @app.command()
@@ -160,6 +294,11 @@ def add_phase(
         "--workflow",
         help="Optional workflow file path inside the pack when the default should not be used.",
     ),
+    worker_environment: str | None = typer.Option(
+        None,
+        "--worker-environment",
+        help="Use this named container environment instead of the default mock worker.",
+    ),
 ) -> None:
     """Append a dummy phase to the editable draft workflow."""
 
@@ -169,8 +308,45 @@ def add_phase(
         phase_name=phase_name,
         pack_root=pack,
         workflow=workflow,
+        worker_environment=worker_environment,
     )
     console.print(f"Added phase scaffold: {phase_dir}")
+
+
+@app.command("add-worker-environment")
+def add_worker_environment_command(
+    workspace: Path = typer.Argument(..., help="Workspace whose editable pack should receive the environment."),
+    name: str = typer.Argument(..., help="Name that phase workers use in worker_environment."),
+    provider: str = typer.Option(..., "--provider", help="Provider CLI, such as codex, claude_code, or copilot."),
+    image: str | None = typer.Option(None, "--image", help="Docker image tag. Defaults from the environment name."),
+    build_context: str | None = typer.Option(
+        None,
+        "--build-context",
+        help="Optional Docker build context, relative to the pack root unless absolute.",
+    ),
+    auto_build: bool = typer.Option(
+        True,
+        "--auto-build/--no-auto-build",
+        help="Build the image automatically when its tag is not present locally.",
+    ),
+    pack: Path | None = typer.Option(
+        None,
+        "--pack",
+        help="Optional explicit editable pack path. Defaults to the workspace-linked source pack.",
+    ),
+) -> None:
+    """Add a named container environment to an editable workflow pack."""
+
+    manifest_path = add_worker_environment(
+        workspace,
+        name,
+        provider=provider,
+        image=image,
+        build_context=build_context,
+        auto_build=auto_build,
+        pack_root=pack,
+    )
+    console.print(f"Added worker environment '{name}' to {manifest_path}")
 
 
 @app.command("run-phase")
@@ -184,12 +360,33 @@ def run_phase(
     command_template: str | None = typer.Option(
         None,
         "--command-template",
-        help="Command template used by the mock worker backend instead of the built-in mock.",
+        help="Override configured worker backends with a command-template backend.",
+    ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help="Override configured worker backends with mock, command_template, or container.",
+    ),
+    provider: str | None = typer.Option(None, "--provider", help="Provider for --backend container."),
+    image: str = typer.Option(
+        "hep-conductor-worker:local",
+        "--image",
+        help="Container image for --backend container.",
+    ),
+    provider_args: list[str] | None = typer.Option(
+        None,
+        "--provider-arg",
+        help="Provider CLI argument for --backend container. Can be passed more than once.",
     ),
 ) -> None:
     """Run one phase using the pack linked to the workspace."""
 
-    state = run_one_phase(workspace, phase_id, workflow=workflow, backend=_backend(command_template))
+    state = run_one_phase(
+        workspace,
+        phase_id,
+        workflow=workflow,
+        backend=_backend_override(backend, command_template, provider, image, provider_args),
+    )
     console.print(f"Completed phases: {', '.join(state.completed_phases)}")
 
 
@@ -203,12 +400,32 @@ def run(
     command_template: str | None = typer.Option(
         None,
         "--command-template",
-        help="Command template used by the mock worker backend instead of the built-in mock.",
+        help="Override configured worker backends with a command-template backend.",
+    ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help="Override configured worker backends with mock, command_template, or container.",
+    ),
+    provider: str | None = typer.Option(None, "--provider", help="Provider for --backend container."),
+    image: str = typer.Option(
+        "hep-conductor-worker:local",
+        "--image",
+        help="Container image for --backend container.",
+    ),
+    provider_args: list[str] | None = typer.Option(
+        None,
+        "--provider-arg",
+        help="Provider CLI argument for --backend container. Can be passed more than once.",
     ),
 ) -> None:
     """Run every remaining phase in the linked workspace pack."""
 
-    state = run_all(workspace, workflow=workflow, backend=_backend(command_template))
+    state = run_all(
+        workspace,
+        workflow=workflow,
+        backend=_backend_override(backend, command_template, provider, image, provider_args),
+    )
     console.print(f"Completed phases: {', '.join(state.completed_phases)}")
 
 
@@ -222,12 +439,32 @@ def resume(
     command_template: str | None = typer.Option(
         None,
         "--command-template",
-        help="Command template used by the mock worker backend instead of the built-in mock.",
+        help="Override configured worker backends with a command-template backend.",
+    ),
+    backend: str | None = typer.Option(
+        None,
+        "--backend",
+        help="Override configured worker backends with mock, command_template, or container.",
+    ),
+    provider: str | None = typer.Option(None, "--provider", help="Provider for --backend container."),
+    image: str = typer.Option(
+        "hep-conductor-worker:local",
+        "--image",
+        help="Container image for --backend container.",
+    ),
+    provider_args: list[str] | None = typer.Option(
+        None,
+        "--provider-arg",
+        help="Provider CLI argument for --backend container. Can be passed more than once.",
     ),
 ) -> None:
     """Resume execution from the current phase recorded in workspace state."""
 
-    state = run_all(workspace, workflow=workflow, backend=_backend(command_template))
+    state = run_all(
+        workspace,
+        workflow=workflow,
+        backend=_backend_override(backend, command_template, provider, image, provider_args),
+    )
     console.print(f"Current phase: {state.current_phase}")
 
 
