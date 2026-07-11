@@ -137,7 +137,7 @@ uv run hep-conductor run-phase `
 ```
 
 Define reusable container environments in `pack.yaml`. They centralize provider
-setup, image tags, build context, mounts, and optional build-on-first-use:
+setup, image tags, managed runtime state, optional mounts, and build-on-first-use:
 
 ```yaml
 worker_environments:
@@ -186,6 +186,10 @@ worker_environments:
       strategy: provider-config/codex/strategy.config.toml
 ```
 
+Codex copies the selected profile into its managed state volume and invokes it
+with Codex's profile support. This lets phase profiles provide different MCP
+servers and tool policy without changing personal Codex configuration.
+
 Build a named environment ahead of a run:
 
 ```powershell
@@ -198,38 +202,44 @@ so later workers using the same image do not rebuild it.
 
 Container workers run a selected provider CLI inside Docker. The image uses
 Pixi for the runtime environment and installs the `codex`, `claude`, and
-`copilot` CLIs. Credentials stay outside the image and must be passed at
-runtime with environment passthrough or Docker mounts:
+`copilot` CLIs. Credentials are never baked into the image. The validated
+Codex environment uses an isolated workspace Docker volume and an explicit
+interactive login; custom providers can use runtime environment passthrough or
+mounts when appropriate:
 
 ```yaml
 workers:
   - role: executor
     backend: container
     worker_environment: codex
-    provider_args:
-      - exec
-      - --prompt
-      - "{prompt_path}"
 ```
 
 The built-in provider names dispatch to `codex`, `claude` for `claude_code`,
 and `copilot` for `copilot`. Custom provider names are treated as executable
 commands inside the container. With no `provider_args`, the worker entrypoint
 uses each built-in CLI's non-interactive prompt mode. Set `provider_args` only
-when the provider needs a custom full command-line invocation.
+when the provider needs a custom full command-line invocation. Codex runs with
+workspace-write sandboxing, no approval prompts, and no user/project rules so
+normal phase execution does not stop for an interactive trust decision.
 
 Use `worker-shell` to debug the exact container configuration a phase will use.
 It applies the selected worker's image, workspace mount, `mounts`, environment,
 environment passthrough, Docker arguments, and optional automatic image build,
-then opens `pixi run bash` without a timeout:
+then opens the same managed runtime used by phase execution without a timeout:
 
 ```powershell
 uv run hep-conductor worker-shell $workspace strategy --role executor
 ```
 
-For example, use the shell to run `codex login`, `codex mcp list`, `claude`, or
-`copilot login`. `${NAME}` in a mount source expands the host environment
-variable `NAME`; a missing variable is reported before Docker is started.
+For a Codex environment, use the shell once to run `codex login`; this stores
+authentication only in the workspace-specific Docker volume. Then use
+`codex mcp list` to inspect the selected configuration. `${NAME}` in a custom
+mount source expands the host environment variable `NAME`; a missing variable
+is reported before Docker is started.
+
+Claude Code and Copilot provider adapters are planned, but their managed login,
+profile, and non-interactive behavior is not implemented yet. Track progress in
+GitHub issues #1 and #2.
 
 Use the default mock worker when adding a draft phase, or opt into a named
 container environment:

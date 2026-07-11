@@ -39,8 +39,8 @@ Important modules:
   state persistence.
 - `src/hep_conductor/prompt.py`: prompt assembly from role prompt, phase prompt,
   user prompt, technology policy, and runtime context.
-- `src/hep_conductor/backend/`: `WorkerBackend`, `MockBackend`, and
-  `CommandTemplateBackend`.
+- `src/hep_conductor/backend/`: backend factory plus mock, command-template,
+  and Docker container worker implementations.
 - `src/hep_conductor/checks.py`: deterministic checks.
 - `src/hep_conductor/engine.py`: current linear runner.
 - `src/hep_conductor/cli.py`: thin Typer CLI over library APIs.
@@ -49,6 +49,32 @@ The current runner is a simple persisted phase cursor, not yet the full
 retry/regression state machine. If implementing retries, backtracking, fixer
 loops, or human approval flows, follow the top-level workspace design note:
 `2026-07-07 - State Machine Lifecycle Plan.md`.
+
+## Container Workers
+
+- Backend selection is phase-specific. A worker can use `mock`,
+  `command_template`, or `container`; bare role entries remain mock workers for
+  backward compatibility.
+- `pack.yaml` owns named `worker_environments`. A phase worker selects one with
+  `worker_environment`; the environment owns provider, image, mounts,
+  environment variables, and build configuration.
+- Managed provider state is provider-neutral: set `managed_state_path` and
+  `managed_state_env` on an environment. The conductor creates a Docker named
+  volume per analysis ID and worker environment, rather than mounting a user's
+  personal provider home.
+- For Codex, use `worker-shell` and run `codex login` once. Authentication,
+  trust state, sessions, and SQLite databases then remain in the workspace
+  volume. Never add a mount of a user's `~/.codex` to a generated environment.
+- Pack-managed provider profiles support phase-specific MCP/tool setup. Declare
+  profile files under `worker_environments.<name>.profiles`, then select one on
+  a worker with `provider_profile`. The compiler validates and resolves the
+  file before the container runs.
+- Keep provider-specific CLI flags and configuration semantics in
+  `docker/worker/worker-entrypoint.sh`; keep volume lifecycle, mounts, prompt
+  paths, transcripts, and artifacts provider-neutral in Python.
+- Codex is the validated adapter. Claude Code and Copilot support are tracked
+  in GitHub issues #1 and #2; do not imply they have the same managed-login or
+  profile behavior until their adapters are implemented and tested.
 
 ## Development Commands
 
@@ -69,6 +95,10 @@ uv run hep-conductor validate-pack ..\hep-packs\packs\iris-hep-analysis
 
 Run the README smoke path after changing CLI, workspace, backend, prompt, or
 engine behavior.
+
+For container runtime changes, also build the bundled image and use a harmless
+Docker probe or `worker-shell`; do not send a real workspace prompt to an
+external provider merely to test command construction.
 
 ## Testing Expectations
 
