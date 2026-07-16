@@ -7,14 +7,14 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-import typer
 import yaml
 from typer.testing import CliRunner
 
 from hep_conductor.backend import CommandTemplateBackend, ContainerBackend, MockBackend, build_worker_image
-from hep_conductor.cli import _resolve_user_prompt, app
+from hep_conductor.cli import _resolve_prompt_source, app
 from hep_conductor.compiler import compile_workflow
 from hep_conductor.engine import run_phase
+from hep_conductor.input_bundle import InputBundleError
 from hep_conductor.loader import PackLoadError
 from hep_conductor.models import WorkerConfig, WorkerInvocation, WorkerMountConfig
 from hep_conductor.scaffold import add_phase_to_workflow, add_worker_environment, scaffold_workspace
@@ -245,6 +245,8 @@ def test_container_backend_uses_workspace_managed_state_volume(tmp_path: Path) -
     )
     workspace = tmp_path / "workspace"
     workspace.mkdir()
+    (workspace / "inputs").mkdir()
+    (workspace / "inputs" / "prompt.md").write_text("Prompt", encoding="utf-8")
     prompt = workspace / "prompts/prompt.md"
     prompt.parent.mkdir()
     prompt.write_text("Prompt", encoding="utf-8")
@@ -299,6 +301,39 @@ def test_init_and_run_phase_with_mock_backend(tmp_path: Path) -> None:
     assert "Original user prompt:\nMeasure a toy process" in log_text
     assert "Technology policy:\n- Prefer uproot for ROOT file I/O." in log_text
     assert "Expected outputs:\n- outputs/strategy.md" in log_text
+
+
+def test_init_materializes_directory_prompt_bundle(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    source = tmp_path / "user-inputs"
+    write(source / "prompt.md", "Analyze the attached reference.\n")
+    write(source / "notes.txt", "Important context.\n")
+    write(source / "figures" / "plot.png", "not really an image\n")
+
+    workspace, _, _ = init_workspace(tmp_path / "analysis", pack, None, "analysis-inputs", source)
+
+    assert (workspace.inputs_dir / "prompt.md").read_text(encoding="utf-8") == (
+        "Analyze the attached reference.\n"
+    )
+    assert (workspace.inputs_dir / "notes.txt").exists()
+    assert (workspace.inputs_dir / "figures" / "plot.png").exists()
+
+    state = run_phase(workspace.root, "strategy", backend=MockBackend())
+    assert state.completed_phases == ["strategy"]
+    transcript = state.worker_results[-1].transcript_path
+    assert transcript is not None
+    transcript_text = transcript.read_text(encoding="utf-8")
+    assert "inputs/notes.txt" in transcript_text
+    assert "inputs/figures/plot.png" in transcript_text
+
+
+def test_directory_prompt_source_requires_root_prompt_file(tmp_path: Path) -> None:
+    pack = make_pack(tmp_path)
+    source = tmp_path / "missing-prompt"
+    source.mkdir()
+
+    with pytest.raises(InputBundleError, match="root prompt.md"):
+        init_workspace(tmp_path / "analysis", pack, None, "analysis-inputs", source)
 
 
 def test_command_template_backend_creates_expected_output(tmp_path: Path) -> None:
@@ -459,12 +494,16 @@ def test_container_backend_shell_uses_configured_mounts_and_environment(
         )
     )
 
-    command = backend.shell_command(tmp_path / "workspace", "analysis-test")
+    workspace = tmp_path / "workspace"
+    (workspace / "inputs").mkdir(parents=True)
+    (workspace / "inputs" / "prompt.md").write_text("Prompt", encoding="utf-8")
+    command = backend.shell_command(workspace, "analysis-test")
 
     assert command[:3] == ["docker", "run", "--rm"]
     assert "HEP_CONDUCTOR_PROVIDER=codex" in command
     assert "EXTRA=1" in command
     assert f"{codex_home}:/root/.codex" in command
+    assert f"{workspace / 'inputs'}:/workspace/inputs:ro" in command
     assert command[-5:] == [
         "--env",
         "HEP_CONDUCTOR_INTERACTIVE_SHELL=1",
@@ -542,6 +581,11 @@ def test_cli_worker_shell_resolves_configured_container_worker(
     result = runner.invoke(app, ["worker-shell", str(workspace.root), "strategy", "--role", "executor"])
 
     assert result.exit_code == 0
+    assert "Automatic phase command: docker run --rm" in result.output
+    assert "HEP_CONDUCTOR_PROMPT_PATH=/workspace/prompts/strategy_executor_001.md" in result.output
+    assert "HEP_CONDUCTOR_PHASE_ID=strategy" in result.output
+    assert "Provider command (inside the worker shell): codex exec" in result.output
+    assert (workspace.root / "prompts/strategy_executor_001.md").exists()
     assert commands[0][-5:] == [
         "--env",
         "HEP_CONDUCTOR_INTERACTIVE_SHELL=1",
@@ -586,7 +630,7 @@ def test_scaffold_workspace_creates_runnable_dummy_phase(tmp_path: Path) -> None
     workspace, pack = scaffold_workspace(
         tmp_path / "draft",
         analysis_id="draft-001",
-        user_prompt="Start a new workflow",
+        prompt_source="Start a new workflow",
         phase_id="hello_world",
         phase_name="Hello World",
     )
@@ -594,6 +638,7 @@ def test_scaffold_workspace_creates_runnable_dummy_phase(tmp_path: Path) -> None
     assert [phase.id for phase in compiled.phases] == ["hello_world"]
     assert (pack / "phases/hello_world/phase.yaml").exists()
     assert (workspace / "workflow_pack/pack.yaml").exists()
+    assert (workspace / "inputs/prompt.md").read_text(encoding="utf-8") == "Start a new workflow"
     assert (workspace / ".hep-conductor/source_pack_path.txt").read_text(encoding="utf-8") == str(pack)
 
     state = run_phase(workspace, "hello_world", backend=MockBackend("hello\n"))
@@ -605,7 +650,7 @@ def test_add_phase_appends_dummy_to_draft_workflow(tmp_path: Path) -> None:
     workspace, pack = scaffold_workspace(
         tmp_path / "draft",
         analysis_id="draft-002",
-        user_prompt="Start a new workflow",
+        prompt_source="Start a new workflow",
         phase_id="first_phase",
     )
     phase_dir = add_phase_to_workflow(workspace, "second_phase", phase_name="Second Phase")
@@ -620,7 +665,7 @@ def test_add_phase_can_use_named_worker_environment(tmp_path: Path) -> None:
     workspace, pack = scaffold_workspace(
         tmp_path / "draft",
         analysis_id="draft-004",
-        user_prompt="Start a new workflow",
+        prompt_source="Start a new workflow",
         phase_id="first_phase",
     )
     manifest = pack / "pack.yaml"
@@ -647,7 +692,7 @@ def test_add_worker_environment_appends_valid_container_spec(tmp_path: Path) -> 
     workspace, pack = scaffold_workspace(
         tmp_path / "draft",
         analysis_id="draft-005",
-        user_prompt="Start a new workflow",
+        prompt_source="Start a new workflow",
         phase_id="first_phase",
     )
 
@@ -670,7 +715,7 @@ def test_scaffold_files_explain_prompt_and_config_roles(tmp_path: Path) -> None:
     workspace, pack = scaffold_workspace(
         tmp_path / "draft",
         analysis_id="draft-003",
-        user_prompt="Start a new workflow",
+        prompt_source="Start a new workflow",
         phase_id="first_phase",
     )
     phase_yaml = (pack / "phases/first_phase/phase.yaml").read_text(encoding="utf-8")
@@ -681,6 +726,7 @@ def test_scaffold_files_explain_prompt_and_config_roles(tmp_path: Path) -> None:
     assert "This file is read by hep-conductor; it is not sent to the LLM verbatim" in phase_yaml
     assert "How this file is handed to the LLM" not in phase_yaml
     assert "assembled prompt is written to the workspace under `prompts/`" in phase_prompt
+    assert "inputs/prompt.md" in phase_prompt
     assert "It does not contain the phase" in workflow_yaml
 
     add_phase_to_workflow(workspace, "second_phase")
@@ -690,17 +736,37 @@ def test_scaffold_files_explain_prompt_and_config_roles(tmp_path: Path) -> None:
     assert "- use: phases/second_phase" in updated_workflow
 
 
-def test_resolve_user_prompt_accepts_file(tmp_path: Path) -> None:
+def test_resolve_prompt_source_accepts_file(tmp_path: Path) -> None:
     prompt_file = tmp_path / "prompt.md"
     prompt_file.write_text("# Long prompt\n\nDo the analysis.\n", encoding="utf-8")
-    assert _resolve_user_prompt(None, prompt_file) == "# Long prompt\n\nDo the analysis.\n"
+    assert _resolve_prompt_source(str(prompt_file)) == prompt_file
 
 
-def test_resolve_user_prompt_rejects_inline_and_file(tmp_path: Path) -> None:
-    prompt_file = tmp_path / "prompt.md"
-    prompt_file.write_text("Prompt\n", encoding="utf-8")
-    with pytest.raises(typer.BadParameter):
-        _resolve_user_prompt("inline", prompt_file)
+def test_resolve_prompt_source_accepts_inline_text() -> None:
+    assert _resolve_prompt_source("inline prompt") == "inline prompt"
+
+
+def test_scaffold_workspace_accepts_directory_prompt_bundle(tmp_path: Path) -> None:
+    source = tmp_path / "user-inputs"
+    write(source / "prompt.md", "Start with these files.\n")
+    write(source / "reference.pdf", "pdf bytes\n")
+
+    workspace, _ = scaffold_workspace(
+        tmp_path / "draft",
+        analysis_id="draft-inputs",
+        prompt_source=source,
+    )
+
+    assert (workspace / "inputs/prompt.md").read_text(encoding="utf-8") == "Start with these files.\n"
+    assert (workspace / "inputs/reference.pdf").read_text(encoding="utf-8") == "pdf bytes\n"
+
+
+def test_scaffold_workspace_creates_editable_starter_prompt(tmp_path: Path) -> None:
+    workspace, _ = scaffold_workspace(tmp_path / "draft", analysis_id="draft-starter")
+
+    assert (workspace / "inputs/prompt.md").read_text(encoding="utf-8") == (
+        "# User Prompt\n\nDescribe the analysis task here.\n"
+    )
 
 
 def test_cli_help_documents_commands_and_arguments() -> None:
@@ -734,6 +800,15 @@ def test_cli_help_documents_commands_and_arguments() -> None:
     assert "Optional workflow path inside the linked pack" in run_phase_help.output
     assert "--command-template" in run_phase_help.output
     assert "--backend" in run_phase_help.output
+
+    init_help = runner.invoke(app, ["init", "--help"])
+    assert init_help.exit_code == 0
+    assert "--prompt" in init_help.output
+    assert "root prompt.md" in init_help.output
+
+    scaffold_help = runner.invoke(app, ["scaffold-workspace", "--help"])
+    assert scaffold_help.exit_code == 0
+    assert "--prompt" in scaffold_help.output
 
     worker_shell_help = runner.invoke(app, ["worker-shell", "--help"])
     assert worker_shell_help.exit_code == 0

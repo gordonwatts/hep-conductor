@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import subprocess
 import uuid
 from abc import ABC, abstractmethod
@@ -114,7 +115,7 @@ class ContainerBackend(WorkerBackend):
         invocation_id = str(uuid.uuid4())
         transcript = invocation.workspace_path / "logs" / f"{invocation.phase_id}_{invocation.role}_{invocation_id}.log"
         transcript.parent.mkdir(parents=True, exist_ok=True)
-        command = self._docker_run_command(invocation)
+        command = self.docker_run_command(invocation)
         configured_environment = self.config.environment | invocation.environment
         env = os.environ.copy()
         env.update(configured_environment)
@@ -174,7 +175,9 @@ class ContainerBackend(WorkerBackend):
             },
         )
 
-    def _docker_run_command(self, invocation: WorkerInvocation) -> list[str]:
+    def docker_run_command(self, invocation: WorkerInvocation) -> list[str]:
+        """Build the Docker command used for an automatic worker invocation."""
+
         workspace = invocation.workspace_path.resolve()
         container_prompt = self._container_path(invocation.prompt_path, workspace)
         container_outputs = [self._container_path(path, workspace) for path in invocation.expected_outputs]
@@ -201,6 +204,11 @@ class ContainerBackend(WorkerBackend):
         command.extend(self._provider_args(container_prompt, container_outputs, invocation))
         return command
 
+    def _docker_run_command(self, invocation: WorkerInvocation) -> list[str]:
+        """Backward-compatible private alias for the automatic run command."""
+
+        return self.docker_run_command(invocation)
+
     def shell_command(self, workspace_path: Path, analysis_id: str) -> list[str]:
         """Build an interactive shell command using this worker's runtime configuration."""
 
@@ -218,6 +226,27 @@ class ContainerBackend(WorkerBackend):
             ]
         )
         return command
+
+    def provider_shell_command(self, invocation: WorkerInvocation) -> str:
+        """Build the provider command to run manually inside the worker shell."""
+
+        workspace = invocation.workspace_path.resolve()
+        prompt_path = self._container_path(invocation.prompt_path, workspace)
+        provider_args = self._provider_args(prompt_path, [], invocation)
+        if provider_args:
+            return shlex.join([self.config.provider, *provider_args])
+        prompt = f"$(cat {shlex.quote(prompt_path)})"
+        if self.config.provider == "codex":
+            args = ["codex", "exec", "--sandbox", "workspace-write", "--ask-for-approval", "never", "--ignore-rules"]
+            if self.config.provider_profile:
+                args.extend(["--profile", self.config.provider_profile])
+        elif self.config.provider == "claude_code":
+            args = ["claude", "-p"]
+        elif self.config.provider == "copilot":
+            args = ["copilot", "-p"]
+        else:
+            args = [self.config.provider]
+        return f"{shlex.join(args)} {prompt}"
 
     def run_shell(self, workspace_path: Path, analysis_id: str) -> subprocess.CompletedProcess[str]:
         """Open an interactive shell without a worker timeout or captured output."""
@@ -239,6 +268,15 @@ class ContainerBackend(WorkerBackend):
             "--volume",
             f"{workspace}:{self.config.container_workspace}",
         ]
+        input_bundle = workspace / "inputs"
+        if not input_bundle.is_dir():
+            raise ValueError(f"Input bundle does not exist: {input_bundle}")
+        command.extend(
+            [
+                "--volume",
+                f"{input_bundle}:{self.config.container_workspace}/inputs:ro",
+            ]
+        )
         for key in self.config.env_passthrough:
             if key in os.environ:
                 command.extend(["--env", key])

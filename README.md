@@ -56,7 +56,7 @@ uv run hep-conductor init `
   $workspace `
   ..\hep-packs\packs\iris-hep-analysis `
   hello-001 `
-  --user-prompt-file $prompt
+  --prompt $prompt
 ```
 
 Run the first phase with the configured worker backend. Scaffolded and example
@@ -82,7 +82,8 @@ workers:
 Useful files to inspect:
 
 ```powershell
-Get-Content "$workspace\prompt.md"
+Get-Content "$workspace\inputs\prompt.md"
+Get-ChildItem "$workspace\inputs" -Recurse
 Get-Content "$workspace\prompts\strategy_executor_001.md"
 Get-Content "$workspace\outputs\phase1_strategy\STRATEGY.md"
 Get-Content "$workspace\.hep-conductor\workflow_state.json"
@@ -128,7 +129,7 @@ uv run hep-conductor init `
   $workspace `
   ..\hep-packs\packs\iris-hep-analysis `
   hello-command-001 `
-  --user-prompt-file $prompt
+  --prompt $prompt
 
 uv run hep-conductor run-phase `
   $workspace `
@@ -253,7 +254,11 @@ uv run hep-conductor add-phase $workspace execution --worker-environment codex
 Use `scaffold-workspace` when you want to start a new workflow from scratch.
 It creates an editable draft workflow pack inside the workspace under
 `workflow_source/`, initializes the analysis workspace, and creates one dummy
-phase.
+phase. The `--prompt` value can be inline text, a text file, or a directory
+whose root contains `prompt.md`; all forms become the workspace's canonical
+`inputs/` bundle. If omitted, scaffolding creates an editable starter
+`inputs/prompt.md` so you can fill in the prompt and add files directly before
+running the phase.
 
 ```powershell
 $workspace = "$env:TEMP\hep-conductor-draft"
@@ -269,10 +274,29 @@ Draft a new workflow.
 uv run hep-conductor scaffold-workspace `
   $workspace `
   draft-001 `
-  --user-prompt-file $prompt `
+  --prompt $prompt `
   --phase-id first_phase `
   --phase-name "First Phase"
 ```
+
+For additional PDFs, text files, images, or nested inputs, pass a directory
+containing `prompt.md` at its root:
+
+```text
+user-inputs/
+  prompt.md
+  reference.pdf
+  notes.txt
+  figures/result.png
+```
+
+```powershell
+uv run hep-conductor scaffold-workspace $workspace draft-002 --prompt .\user-inputs
+```
+
+The resulting workspace stores the complete bundle under `$workspace\inputs\`.
+Container workers see it at `/workspace/inputs` as a read-only mount, while
+their declared outputs remain writable.
 
 The editable source files are created under:
 

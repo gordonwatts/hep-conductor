@@ -13,6 +13,7 @@ from .workspace import init_workspace
 
 PHASE_ID_PATTERN = re.compile(r"^[a-z][a-z0-9_]*$")
 WORKER_ENVIRONMENT_PATTERN = re.compile(r"^[a-z][a-z0-9_-]*$")
+DEFAULT_INPUT_PROMPT = "# User Prompt\n\nDescribe the analysis task here.\n"
 DEFAULT_PROVIDER_STATE: dict[str, tuple[str, str]] = {
     "codex": ("/root/.codex", "CODEX_HOME"),
 }
@@ -95,8 +96,8 @@ def scaffold_phase(
         {worker_config}
 
         # Variables and artifacts the conductor expects to have available before
-        # running this phase. `user_prompt` is copied into the analysis workspace
-        # as `prompt.md` during workspace initialization.
+        # running this phase. The original user prompt is stored in the analysis
+        # workspace input bundle as `inputs/prompt.md`.
         requires:
           variables:
             - user_prompt
@@ -132,7 +133,8 @@ def scaffold_phase(
         renders this Markdown with runtime variables, then combines it with:
 
         - the worker role prompt from `roles/executor.md`,
-        - the original user prompt stored in the workspace as `prompt.md`,
+        - the original user prompt stored in the workspace input bundle as
+          `inputs/prompt.md`,
         - runtime context such as the analysis ID and expected output paths,
         - any technology policy selected by the workflow.
 
@@ -265,7 +267,7 @@ def scaffold_workspace(
     workspace: Path | str,
     *,
     analysis_id: str,
-    user_prompt: str,
+    prompt_source: str | Path | None = None,
     workflow_name: str = "draft_workflow",
     pack_name: str = "draft-pack",
     phase_id: str = "draft_phase",
@@ -285,7 +287,7 @@ def scaffold_workspace(
         pack_root,
         f"workflows/{workflow_name}.yaml",
         analysis_id,
-        user_prompt,
+        prompt_source if prompt_source is not None else DEFAULT_INPUT_PROMPT,
     )
     return workspace_path, pack_root
 

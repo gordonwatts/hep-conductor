@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shlex
 from pathlib import Path
 
 import typer
@@ -11,8 +12,11 @@ from rich.console import Console
 
 from .backend import CommandTemplateBackend, ContainerBackend, MockBackend, WorkerBackend, build_worker_image
 from .compiler import compile_workflow
-from .engine import run_all, run_phase as run_one_phase
-from .models import WorkerConfig
+from .engine import prepare_phase, run_all, run_phase as run_one_phase
+from .input_bundle import InputBundleError
+from .input_bundle import input_bundle_files
+from .models import CompiledPhase, WorkerConfig, WorkerInvocation
+from .prompt import assemble_prompt
 from .scaffold import add_phase_to_workflow, add_worker_environment, scaffold_workspace
 from .workspace import AnalysisWorkspace, init_workspace
 
@@ -52,16 +56,11 @@ def _backend_override(
     raise typer.BadParameter(f"Unknown backend: {backend}")
 
 
-def _resolve_user_prompt(user_prompt: str | None, user_prompt_file: Path | None) -> str:
-    if user_prompt and user_prompt_file:
-        raise typer.BadParameter("Use either --user-prompt or --user-prompt-file, not both")
-    if user_prompt_file:
-        if not user_prompt_file.exists():
-            raise typer.BadParameter(f"Prompt file does not exist: {user_prompt_file}")
-        return user_prompt_file.read_text(encoding="utf-8")
-    if user_prompt is not None:
-        return user_prompt
-    raise typer.BadParameter("Provide --user-prompt or --user-prompt-file")
+def _resolve_prompt_source(prompt: str) -> str | Path:
+    """Resolve inline prompt text, a prompt file, or an input directory."""
+
+    candidate = Path(prompt).expanduser()
+    return candidate if candidate.exists() else prompt
 
 
 def _container_worker_for_phase(
@@ -69,7 +68,7 @@ def _container_worker_for_phase(
     phase_id: str,
     role: str,
     workflow: str | None,
-) -> ContainerBackend:
+) -> tuple[ContainerBackend, CompiledPhase, WorkerConfig]:
     workspace = AnalysisWorkspace(workspace_path)
     compiled = compile_workflow(workspace.resolve_pack_root(), workflow)
     phase = next((candidate for candidate in compiled.phases if candidate.id == phase_id), None)
@@ -94,7 +93,7 @@ def _container_worker_for_phase(
         raise typer.BadParameter(
             f"Worker '{role}' in phase '{phase_id}' uses backend '{worker.backend}', not container."
         )
-    return ContainerBackend(worker)
+    return ContainerBackend(worker), phase, worker
 
 
 @app.callback()
@@ -185,7 +184,37 @@ def worker_shell(
 ) -> None:
     """Open an interactive shell matching one configured container worker."""
 
-    backend = _container_worker_for_phase(workspace, phase_id, role, workflow)
+    backend, phase, worker = _container_worker_for_phase(workspace, phase_id, role, workflow)
+    analysis_workspace, compiled, state, phase, input_bundle, user_prompt = prepare_phase(
+        workspace, phase_id, workflow=workflow
+    )
+    prompt_path = analysis_workspace.prompts_dir / f"{phase.id}_{role}_001.md"
+    assemble_prompt(
+        compiled,
+        phase,
+        role,
+        state,
+        user_prompt,
+        prompt_path,
+        input_files=[path.relative_to(input_bundle).as_posix() for path in input_bundle_files(input_bundle)],
+    )
+    invocation = WorkerInvocation(
+        analysis_id=state.analysis_id,
+        workflow_id=state.workflow_name,
+        phase_id=phase.id,
+        role=role,
+        prompt_path=prompt_path,
+        workspace_path=analysis_workspace.root,
+        allowed_read_paths=[analysis_workspace.inputs_dir],
+        allowed_write_paths=[analysis_workspace.root],
+        expected_outputs=[
+            analysis_workspace.root / artifact.path
+            for artifact in phase.produced_artifacts
+            if artifact.path
+        ],
+        timeout_seconds=worker.timeout_seconds,
+        environment=worker.environment,
+    )
     build = backend.build_image()
     if build is not None and build.returncode != 0:
         console.print(build.stdout)
@@ -194,8 +223,12 @@ def worker_shell(
     console.print(
         "Opening worker shell. Log in here to authenticate the workspace-managed provider runtime."
     )
-    analysis_workspace = AnalysisWorkspace(workspace)
-    completed = backend.run_shell(analysis_workspace.root, analysis_workspace.load_state().analysis_id)
+    console.print(
+        "Automatic phase command: "
+        + shlex.join(backend.docker_run_command(invocation))
+    )
+    console.print("Provider command (inside the worker shell): " + backend.provider_shell_command(invocation))
+    completed = backend.run_shell(analysis_workspace.root, state.analysis_id)
     if completed.returncode != 0:
         raise typer.Exit(completed.returncode)
 
@@ -205,11 +238,10 @@ def init(
     workspace: Path = typer.Argument(..., help="Path where the analysis workspace will be created."),
     pack: Path = typer.Argument(..., help="Path to the source workflow pack to snapshot into the workspace."),
     analysis_id: str = typer.Argument(..., help="Stable analysis identifier to record in workspace state."),
-    user_prompt: str | None = typer.Option(None, "--user-prompt", help="Inline prompt text for the analysis."),
-    user_prompt_file: Path | None = typer.Option(
-        None,
-        "--user-prompt-file",
-        help="Path to a file containing the original user prompt.",
+    prompt: str = typer.Option(
+        ...,
+        "--prompt",
+        help="Inline prompt text, a text file, or a directory containing root prompt.md.",
     ),
     workflow: str | None = typer.Argument(
         None,
@@ -218,13 +250,16 @@ def init(
 ) -> None:
     """Initialize a workspace from a workflow pack."""
 
-    _, _, state = init_workspace(
-        workspace,
-        pack,
-        workflow,
-        analysis_id,
-        _resolve_user_prompt(user_prompt, user_prompt_file),
-    )
+    try:
+        _, _, state = init_workspace(
+            workspace,
+            pack,
+            workflow,
+            analysis_id,
+            _resolve_prompt_source(prompt),
+        )
+    except InputBundleError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--prompt") from exc
     console.print(f"Initialized {state.analysis_id} at {workspace}")
 
 
@@ -232,11 +267,10 @@ def init(
 def scaffold_workspace_command(
     workspace: Path = typer.Argument(..., help="Workspace directory where the draft pack will live."),
     analysis_id: str = typer.Argument(..., help="Stable analysis identifier to record in workspace state."),
-    user_prompt: str | None = typer.Option(None, "--user-prompt", help="Inline prompt text for the analysis."),
-    user_prompt_file: Path | None = typer.Option(
+    prompt: str | None = typer.Option(
         None,
-        "--user-prompt-file",
-        help="Path to a file containing the original user prompt.",
+        "--prompt",
+        help="Inline prompt text, a text file, or a directory containing root prompt.md. Defaults to a starter prompt.",
     ),
     workflow_name: str = typer.Option(
         "draft_workflow",
@@ -261,15 +295,18 @@ def scaffold_workspace_command(
 ) -> None:
     """Create a draft workspace with a generated pack and one dummy phase."""
 
-    workspace_path, pack_root = scaffold_workspace(
-        workspace,
-        analysis_id=analysis_id,
-        user_prompt=_resolve_user_prompt(user_prompt, user_prompt_file),
-        workflow_name=workflow_name,
-        pack_name=pack_name,
-        phase_id=phase_id,
-        phase_name=phase_name,
-    )
+    try:
+        workspace_path, pack_root = scaffold_workspace(
+            workspace,
+            analysis_id=analysis_id,
+            prompt_source=_resolve_prompt_source(prompt) if prompt is not None else None,
+            workflow_name=workflow_name,
+            pack_name=pack_name,
+            phase_id=phase_id,
+            phase_name=phase_name,
+        )
+    except InputBundleError as exc:
+        raise typer.BadParameter(str(exc), param_hint="--prompt") from exc
     console.print(f"Initialized draft workspace: {workspace_path}")
     console.print(f"Editable workflow source: {pack_root}")
     console.print(f"Run with: hep-conductor run-phase {workspace_path} {phase_id}")

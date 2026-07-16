@@ -10,6 +10,7 @@ from typing import cast
 
 from .compiler import compile_workflow
 from .events import EventRecorder
+from .input_bundle import prepare_input_bundle
 from .models import ArtifactRecord, CompiledWorkflow, WorkflowState
 
 
@@ -24,17 +25,23 @@ class AnalysisWorkspace:
         self.state_path = self.meta_dir / "workflow_state.json"
         self.events_path = self.meta_dir / "events.jsonl"
         self.source_pack_path = self.meta_dir / "source_pack_path.txt"
+        self.inputs_dir = self.root / "inputs"
         self.prompts_dir = self.root / "prompts"
         self.logs_dir = self.root / "logs"
         self.outputs_dir = self.root / "outputs"
         self.snapshot_dir = self.root / "workflow_pack"
         self.recorder = EventRecorder(self.events_path)
 
-    def create(self, compiled: CompiledWorkflow, analysis_id: str, user_prompt: str) -> WorkflowState:
+    def create(
+        self,
+        compiled: CompiledWorkflow,
+        analysis_id: str,
+        prompt_source: str | Path,
+    ) -> WorkflowState:
         self.root.mkdir(parents=True, exist_ok=True)
         for path in [self.meta_dir, self.prompts_dir, self.logs_dir, self.outputs_dir]:
             path.mkdir(parents=True, exist_ok=True)
-        (self.root / "prompt.md").write_text(user_prompt, encoding="utf-8")
+        prepare_input_bundle(self.inputs_dir, prompt_source)
         self.source_pack_path.write_text(str(compiled.pack_root), encoding="utf-8")
         if self.snapshot_dir.exists():
             shutil.rmtree(self.snapshot_dir)
@@ -97,11 +104,11 @@ def init_workspace(
     pack_root: Path | str,
     workflow: str | None,
     analysis_id: str,
-    user_prompt: str,
+    prompt_source: str | Path,
 ) -> tuple[AnalysisWorkspace, CompiledWorkflow, WorkflowState]:
     compiled = compile_workflow(pack_root, workflow)
     analysis_workspace = AnalysisWorkspace(workspace)
-    state = analysis_workspace.create(compiled, analysis_id, user_prompt)
+    state = analysis_workspace.create(compiled, analysis_id, prompt_source)
     return analysis_workspace, compiled, state
 
 
